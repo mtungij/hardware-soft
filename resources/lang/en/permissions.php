@@ -1,6 +1,7 @@
 <?php
 
 return [
+    'p_4a50c74af38a' => 'Print quotations',
     'apply_discount' => 'Apply Discount',
     'company_role_help' => 'Role changes apply only to users in your company. Shared roles are copied when first saved.',
     'p_7e68617cd6f7' => 'Access pos',

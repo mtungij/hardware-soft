@@ -208,6 +208,12 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Volt::route('settings/inventory', 'settings.inventory')->middleware('can:settings.manage')->name('settings.inventory');
     Volt::route('settings/whatsapp', 'settings.whatsapp')->middleware('can:whatsapp.view_settings')->name('settings.whatsapp');
     Volt::route('settings/whatsapp/logs', 'settings.whatsapp-logs')->middleware('can:whatsapp.view_logs')->name('settings.whatsapp.logs');
+    Volt::route('settings/sms', 'settings.sms')->middleware('can:sms.settings.view')->name('settings.sms');
+    Route::post('settings/sms', [\App\Http\Controllers\CompanySmsSettingsController::class, 'update'])
+        ->middleware('can:sms.settings.manage')->name('settings.sms.update');
+    Route::delete('settings/sms/token', [\App\Http\Controllers\CompanySmsSettingsController::class, 'destroy'])
+        ->middleware('can:sms.settings.manage')->name('settings.sms.token.destroy');
+    Volt::route('settings/sms/logs', 'settings.sms-logs')->middleware('can:sms.logs.view')->name('settings.sms.logs');
     Volt::route('products', 'products.index')->middleware('can:products.view')->name('products.index');
     Volt::route('products/create', 'products.create')->middleware('can:products.create')->name('products.create');
     Volt::route('products/{product}/edit', 'products.edit')->middleware('can:products.edit')->name('products.edit');

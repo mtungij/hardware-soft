@@ -2,7 +2,7 @@
 use App\Models\CompanyPaymentMethod; use App\Models\Quotation; use App\Services\B2bQuotationService; use Illuminate\Auth\Access\AuthorizationException;
 use function Livewire\Volt\computed; use function Livewire\Volt\layout; use function Livewire\Volt\mount; use function Livewire\Volt\state;
 layout('layouts.customer'); state(['quotation'=>null,'rejection_reason'=>'']);
-mount(function(Quotation $quotation){$a=auth('customer')->user();if((int)$quotation->company_id!==(int)$a->company_id||(int)$quotation->customer_id!==(int)$a->customer_id)throw new AuthorizationException;$this->quotation=$quotation->load(['items','additionalCharges','purchaseRequest']);});
+mount(function(Quotation $quotation){$a=auth('customer')->user();abort_if($quotation->isPos(),404);if((int)$quotation->company_id!==(int)$a->company_id||(int)$quotation->customer_id!==(int)$a->customer_id)throw new AuthorizationException;$this->quotation=$quotation->load(['items','additionalCharges','purchaseRequest']);});
 $paymentMethods=computed(fn()=>CompanyPaymentMethod::withoutGlobalScopes()->where('company_id',$this->quotation->company_id)->forDocument($this->quotation->document_type)->get());
 $accept=function(B2bQuotationService $service){$this->quotation=$service->accept($this->quotation,auth('customer')->user());session()->flash('success',__('application.quotation_accepted_hardex_staff_have_been_notified_97f97f1c'));};
 $reject=function(B2bQuotationService $service){$this->validate(['rejection_reason'=>['nullable','string','max:1000']]);$this->quotation=$service->reject($this->quotation,auth('customer')->user(),$this->rejection_reason);session()->flash('success',__('application.quotation_rejected_5e792463'));};

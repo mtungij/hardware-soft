@@ -50,7 +50,9 @@ beforeEach(function () {
 
 function whatsappCompany(): Company
 {
-    return Company::query()->firstOrFail();
+    $companyId = User::withoutGlobalScopes()->where('email', 'admin@buildmart.test')->firstOrFail()->company_id;
+
+    return Company::query()->findOrFail($companyId);
 }
 
 function whatsappSetting(Company $company, array $overrides = []): CompanyWhatsAppSetting

@@ -16,6 +16,7 @@ use App\Services\InventoryService;
 use App\Services\OpeningStockService;
 use App\Services\ProductUnitConversionService;
 use Database\Seeders\DatabaseSeeder;
+use Database\Seeders\HardwareUnitSeeder;
 use Illuminate\Validation\ValidationException;
 use Livewire\Volt\Volt;
 
@@ -28,9 +29,10 @@ beforeEach(function () {
     $this->location->forceFill(['status' => 'active', 'is_active' => true, 'can_receive_stock' => true])->save();
     Setting::query()->firstOrFail()->update(['enable_warehouse' => true]);
 
-    $metre = Unit::where('short_name', 'm')->firstOrFail();
-    $this->roll = Unit::where('short_name', 'roll')->firstOrFail();
-    $this->bundle = Unit::where('short_name', 'bundle')->firstOrFail();
+    $units = Unit::where('company_id', $this->admin->company_id);
+    $metre = (clone $units)->where('short_name', 'm')->firstOrFail();
+    $this->roll = (clone $units)->where('short_name', 'roll')->firstOrFail();
+    $this->bundle = (clone $units)->where('short_name', 'bundle')->firstOrFail();
     $this->product = Product::where('sku', 'BM-CEM-050')->firstOrFail()->replicate();
     $this->product->fill([
         'name' => 'Unit Test Electrical Cable', 'sku' => 'UNIT-CABLE', 'barcode' => null,
@@ -55,12 +57,12 @@ beforeEach(function () {
 });
 
 test('tonne is a weight unit and admins can add future Units master entries', function () {
-    $tonne = Unit::where('short_name', 'tonne')->firstOrFail();
+    $tonne = Unit::where('company_id', $this->admin->company_id)->where('short_name', 'tonne')->firstOrFail();
     expect($tonne->measurementType?->code)->toBe(MeasurementType::WEIGHT)
         ->and($tonne->status)->toBe('active');
-    (new \Database\Seeders\HardwareUnitSeeder($this->admin->company_id, $this->branch->id))->run();
-    expect(Unit::where('short_name', 'tonne')->count())->toBe(1)
-        ->and(Unit::where('short_name', 'tonne')->firstOrFail()->id)->toBe($tonne->id);
+    (new HardwareUnitSeeder($this->admin->company_id, $this->branch->id))->run();
+    expect(Unit::where('company_id', $this->admin->company_id)->where('short_name', 'tonne')->count())->toBe(1)
+        ->and(Unit::where('company_id', $this->admin->company_id)->where('short_name', 'tonne')->firstOrFail()->id)->toBe($tonne->id);
 
     $count = MeasurementType::where('code', MeasurementType::COUNT)->firstOrFail();
     Volt::test('units.index')
@@ -70,7 +72,7 @@ test('tonne is a weight unit and admins can add future Units master entries', fu
         ->set('status', 'active')
         ->call('save')
         ->assertHasNoErrors();
-    $crate = Unit::where('short_name', 'cable-crate')->firstOrFail();
+    $crate = Unit::where('company_id', $this->admin->company_id)->where('short_name', 'cable-crate')->firstOrFail();
     ProductUnitConversion::create([
         'company_id' => $this->admin->company_id, 'product_id' => $this->product->id,
         'unit_id' => $crate->id, 'conversion_factor' => 20, 'purchase_price' => 18000,
@@ -230,9 +232,9 @@ test('editing a PO preserves saved unit snapshots until the user selects another
 });
 
 test('tonne converts directly to different base quantities for different products', function () {
-    $tonne = Unit::where('short_name', 'tonne')->firstOrFail();
-    $bag = Unit::where('short_name', 'bag')->firstOrFail();
-    $piece = Unit::where('short_name', 'pcs')->firstOrFail();
+    $tonne = Unit::where('company_id', $this->admin->company_id)->where('short_name', 'tonne')->firstOrFail();
+    $bag = Unit::where('company_id', $this->admin->company_id)->where('short_name', 'bag')->firstOrFail();
+    $piece = Unit::where('company_id', $this->admin->company_id)->where('short_name', 'pcs')->firstOrFail();
     $count = MeasurementType::where('code', MeasurementType::COUNT)->firstOrFail();
 
     Volt::test('products.create')

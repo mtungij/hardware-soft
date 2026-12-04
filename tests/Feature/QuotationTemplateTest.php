@@ -272,3 +272,33 @@ test('quotation and gallery routes require authentication', function () {
         $this->get($url)->assertRedirect(route('login'));
     }
 });
+
+test('quotation image loading validates bytes and preserves proportions for each company', function () {
+    Storage::fake('public');
+    $disk = Storage::disk('public');
+    $disk->makeDirectory('company-logos');
+    $cases = ['wide' => [900, 225], 'square' => [128, 128]];
+    $other = $this->company->replicate();
+    $other->company_name = 'Separate Brand';
+    $other->save();
+    foreach ($cases as $format => [$width, $height]) {
+        $image = imagecreatetruecolor($width, $height);
+        imagefill($image, 0, 0, imagecolorallocate($image, $format === 'wide' ? 170 : 80, 80, 40));
+        imagepng($image, $disk->path('company-logos/'.$format.'.png'));
+    }
+    $this->company->update(['logo' => 'company-logos/wide.png']);
+    $other->update(['logo' => 'company-logos/square.png']);
+    $first = $this->documents->sample($this->company);
+    $second = $this->documents->sample($other);
+    expect($first['company']['logo'])->not->toBe($second['company']['logo'])
+        ->and($second['company']['logo_width'])->toBe($second['company']['logo_height'])
+        ->and(round($first['company']['logo_width'] / $first['company']['logo_height'], 1))->toBe(4.0);
+    foreach (['classic', 'modern_blue', 'corporate'] as $key) {
+        expect($this->documents->pdf($first, $key))->toContain('/Subtype /Image');
+    }
+    $disk->put('company-logos/invalid.png', 'not image data');
+    foreach (['company-logos/invalid.png', '../square.png', 'https://example.test/logo.png', 'company-logos/missing.png'] as $bad) {
+        $this->company->update(['logo' => $bad]);
+        expect($this->documents->sample($this->company)['company']['logo'])->toBeNull();
+    }
+});

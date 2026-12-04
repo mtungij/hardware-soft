@@ -61,7 +61,14 @@ test('granting and revoking role permissions preserves other permissions and oth
         ->and($this->otherCashier->fresh()->roles->first()->id)->toBe($templateId)
         ->and($this->template->fresh()->permissions->pluck('name')->all())->toBe(['sales.create', 'products.view']);
     $component->call('editRole', $templateId)
-        ->assertSet('permissions', ['sales.create', 'products.view', 'sales.discount', 'purchases.receive'])
+        ->assertSet('permissions', function ($permissions) {
+            $expected = ['sales.create', 'products.view', 'sales.discount', 'purchases.receive'];
+
+            sort($permissions);
+            sort($expected);
+
+            return $permissions === $expected;
+        })
         ->set('permissions', ['sales.create', 'products.view', 'purchases.receive'])
         ->call('save')->assertHasNoErrors();
     expect($this->cashier->fresh()->can('sales.discount'))->toBeFalse()

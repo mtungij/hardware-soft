@@ -2,16 +2,16 @@
 
 return [
     'classic' => [
-        'name' => 'Classic',
-        'description' => 'Traditional company heading and a bordered product table.',
+        'name' => 'Classic Premium',
+        'description' => 'A clean white layout with charcoal typography and quiet rules.',
     ],
     'modern_blue' => [
         'name' => 'Modern Blue',
-        'description' => 'Split blue masthead, generous whitespace and a clear total panel.',
+        'description' => 'A split teal header and a high-contrast total.',
     ],
     'corporate' => [
-        'name' => 'Corporate',
-        'description' => 'Prominent business identity with a structured three-column brief.',
+        'name' => 'Corporate Premium',
+        'description' => 'A structured business document with a restrained brand accent.',
     ],
     'minimal' => [
         'name' => 'Minimal',

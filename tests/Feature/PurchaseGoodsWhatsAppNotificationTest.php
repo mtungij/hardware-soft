@@ -26,9 +26,9 @@ use Livewire\Volt\Volt;
 beforeEach(function () {
     $this->seed(DatabaseSeeder::class);
     Queue::fake();
-    $this->company = Company::query()->firstOrFail();
-    $this->branch = Branch::query()->where('company_id', $this->company->id)->firstOrFail();
     $this->admin = User::query()->where('email', 'admin@buildmart.test')->firstOrFail();
+    $this->company = Company::query()->findOrFail($this->admin->company_id);
+    $this->branch = Branch::query()->findOrFail($this->admin->branch_id);
     $this->actingAs($this->admin);
     $this->location = app(InventoryService::class)->getMainStoreLocation($this->branch->id);
     $this->location->update(['can_receive_stock' => true, 'is_active' => true, 'status' => 'active']);

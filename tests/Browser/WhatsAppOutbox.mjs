@@ -11,7 +11,7 @@ import { createServer } from 'node:net';
 const root = resolve(import.meta.dirname, '../..');
 const temp = mkdtempSync(`${tmpdir()}/hardex-outbox-`);
 const env = { ...process.env, APP_ENV: 'testing', DB_CONNECTION: 'sqlite', DB_DATABASE: `${temp}/test.sqlite`,
-    DB_URL: '', CACHE_STORE: 'array', SESSION_DRIVER: 'database', SESSION_SECURE_COOKIE: 'false',
+    DB_URL: '', CACHE_STORE: 'array', SESSION_DRIVER: 'database', SESSION_SECURE_COOKIE: 'false', SESSION_DOMAIN: '', SESSION_PATH: '/',
     SYSTEM_OWNER_EMAIL: 'admin@buildmart.test', QUEUE_CONNECTION: 'database', BCRYPT_ROUNDS: '4' };
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 let server, chrome, ws;
@@ -74,18 +74,45 @@ try {
         throw new Error(`Browser condition timed out: ${fn}\n${JSON.stringify(page)}`);
     };
     await send('Page.enable');
+    await send('Page.setBypassCSP', { enabled: true });
     await send('Runtime.enable');
     await send('Page.navigate', { url: `${base}/login` });
-    await waitFor(() => !!document.querySelector('#email') && !!window.Livewire);
-    await evaluate(() => {
-        for (const [selector, value] of [['#email', 'admin@buildmart.test'], ['#password', 'password']]) {
-            const field = document.querySelector(selector);
-            field.value = value;
-            field.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-        [...document.forms].find(form => form.getAttribute('wire:submit') === 'login').requestSubmit();
+    await waitFor(() => !!document.querySelector('#email')?.closest('[wire\\:id]')?.__livewire);
+    await evaluate(async () => {
+        const wire = document.querySelector('#email').closest('[wire\\:id]').__livewire.$wire;
+        wire.$set('form.email', 'admin@buildmart.test', false);
+        wire.$set('form.password', 'password', false);
+        await wire.$call('login');
     });
-    await waitFor(() => location.pathname === '/dashboard');
+    await waitFor(() => location.pathname === '/dashboard' && !!document.querySelector('main'));
+
+
+
+    const navigate = async path => {
+        await send('Page.navigate', { url: base + path });
+        try {
+            await waitFor(target => location.pathname === target && document.readyState === 'complete', path);
+        } catch (error) {
+            throw new Error(`Could not navigate to ${path}`, { cause: error });
+        }
+        assert.equal(await evaluate(() => performance.getEntriesByType('navigation')[0]?.responseStatus), 200, path);
+    };
+    const viewport = async (width, height, mobile) => send('Emulation.setDeviceMetricsOverride', {
+        width, height, mobile, deviceScaleFactor: 1,
+    });
+    const staffRoutes = ['/dashboard', '/products', '/pos', '/inventory-summary', '/direct-stock-in',
+        '/store-stock', '/stock-transfers', '/sales', '/purchases', '/customer-balances',
+        '/customer-payments/create', '/roles', '/settings/inventory'];
+    for (const [width, height, mobile] of [[1440, 900, false], [390, 844, true]]) {
+        await viewport(width, height, mobile);
+        for (const path of staffRoutes) {
+            await navigate(path);
+            assert.ok(await evaluate(() => document.querySelector('main')?.innerText.trim().length), path);
+        }
+        console.log(`PASS: ${staffRoutes.length} authenticated route loads at ${width}px`);
+    }
+    await viewport(1440, 900, false);
+
 
     await send('Page.navigate', { url: `${base}/purchases/create` });
     await waitFor(() => !!document.querySelector('form[wire\\:submit="submitPurchase"]')?.closest('[wire\\:id]')?.__livewire);
@@ -101,11 +128,19 @@ try {
         field.dispatchEvent(new Event('change', { bubbles: true }));
     }, fixtures.product);
     await waitFor(id => [...document.querySelectorAll('[wire\\:id]')].some(el => el.__livewire?.$wire.items?.[0]?.product_id === String(id)), fixtures.product);
-    await evaluate(() => [...document.querySelectorAll('button[type="submit"]')].find(button => button.textContent.trim() === 'Save as Ordered').click());
+    await evaluate(() => {
+        const form = [...document.forms].find(form => form.getAttribute('wire:submit') === 'submitPurchase');
+        const ordered = [...form.querySelectorAll('button[type="submit"]')].find(button => {
+            const action = button.getAttribute('x-on:click') ?? '';
+            return action.includes("'save_status', 'ordered'") && action.includes("'send_purchase_email', false");
+        });
+        ordered.click();
+    });
     await waitFor(() => location.pathname === '/purchases');
     const inspect = () => JSON.parse(execFileSync('php', ['tests/Browser/fixtures/whatsapp-outbox.php', 'inspect'], { cwd: root, env }));
     let result = inspect();
     assert.equal(result.purchases, 1);
+    assert.deepEqual(result.purchase_statuses, ['ordered']);
     assert.equal(result.notifications.filter(row => row.notification_type === 'purchase_order_created').length, 1);
 
     await send('Page.navigate', { url: `${base}/products` });
@@ -131,6 +166,27 @@ try {
         assert.equal(row.recipient_id, fixtures.recipient);
     }
     console.log('PASS: Chrome PO form submission and product delete confirmation create tenant-scoped outbox rows for a branch-scoped user and company-wide recipient.');
+    await navigate('/customer/login');
+    await waitFor(() => !!document.querySelector('#phone')?.closest('[wire\\:id]')?.__livewire);
+    await evaluate(async () => {
+        const wire = document.querySelector('#phone').closest('[wire\\:id]').__livewire.$wire;
+        wire.$set('phone', '255700000009', false);
+        wire.$set('password', 'browser-portal-password', false);
+        await wire.$call('login');
+    });
+    await waitFor(() => location.pathname === '/customer/dashboard');
+    for (const [width, height, mobile] of [[1440, 900, false], [390, 844, true]]) {
+        await viewport(width, height, mobile);
+        await navigate('/customer/dashboard');
+        await navigate('/customer/debts');
+        const brand = await evaluate(async () => {
+            const customer = await fetch('/manifest.webmanifest?portal=customer');
+            const staff = await fetch('/manifest.webmanifest');
+            return [customer.status, (await customer.json()).name, staff.status, (await staff.json()).name];
+        });
+        assert.deepEqual(brand, [200, 'Browser Portal Tenant', 200, 'Hardex POS']);
+        console.log(`PASS: customer dashboard, debts, and tenant-specific manifests at ${width}px`);
+    }
 } catch (error) {
     console.error(serverLog);
     throw error;

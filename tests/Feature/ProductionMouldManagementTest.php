@@ -29,8 +29,9 @@ beforeEach(function () {
     $this->company->update(['manufacturing_enabled' => true]);
     $this->actingAs($this->admin);
     ProductFamily::ensureDefaultsForCompany($this->company->id);
-    $this->concreteFamily = ProductFamily::query()->where('code', 'concrete-blocks')->firstOrFail();
-    $this->pavingFamily = ProductFamily::query()->where('code', 'paving-blocks')->firstOrFail();
+    $families = ProductFamily::query()->where('company_id', $this->company->id);
+    $this->concreteFamily = (clone $families)->where('code', 'concrete-blocks')->firstOrFail();
+    $this->pavingFamily = (clone $families)->where('code', 'paving-blocks')->firstOrFail();
     $this->branch = Branch::query()->whereKey($this->admin->branch_id)->firstOrFail();
     $this->machine = Machine::query()->create([
         'company_id' => $this->company->id, 'branch_id' => $this->branch->id,

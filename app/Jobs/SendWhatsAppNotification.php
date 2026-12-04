@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Models\CompanyWhatsAppSetting;
 use App\Models\CustomerAccount;
+use App\Models\Quotation;
 use App\Models\WhatsAppNotification;
 use App\Services\Gowa;
 use App\Services\WhatsAppDebtPdfService;
@@ -71,6 +72,13 @@ class SendWhatsAppNotification implements ShouldQueue
             return;
         }
 
+        $posQuotation = str_starts_with($notification->notification_type, 'pos_quotation_');
+        if ($posQuotation && ! $this->quotationIsCurrent($notification)) {
+            $this->suppress($notification, 'Quotation is closed or this delivery was replaced.');
+
+            return;
+        }
+
         if (! $this->credentialsAreCurrent($notification)) {
             return;
         }
@@ -91,6 +99,12 @@ class SendWhatsAppNotification implements ShouldQueue
 
         if (! $setting || ! $setting->enabled || $setting->sending_paused || blank($setting->device_id) || $setting->device_id !== $notification->device_id) {
             $this->suppress($notification, 'Company WhatsApp settings are disabled, paused, missing, or no longer match this notification.');
+
+            return;
+        }
+
+        if ($setting->last_device_state !== 'logged_in' && $posQuotation) {
+            $this->suppress($notification, 'Quotation WhatsApp device is disconnected.');
 
             return;
         }
@@ -133,6 +147,7 @@ class SendWhatsAppNotification implements ShouldQueue
         }
         $notification->refresh();
 
+        $sendingToProvider = false;
         try {
             $numberCacheKey = 'whatsapp:number:'.hash('sha256', $setting->device_id.'|'.$notification->phone);
             $isOnWhatsApp = Cache::remember($numberCacheKey, (int) config('gowa.number_check_ttl', 86400), fn (): bool => $gowa->isOnWhatsApp($setting->device_id, $notification->phone));
@@ -159,6 +174,7 @@ class SendWhatsAppNotification implements ShouldQueue
                     default => $gowa->sendText($setting->device_id, $notification->phone, $message),
                 };
             };
+            $sendingToProvider = true;
             $response = $notification->encrypted_message ? DB::transaction($deliver) : $deliver();
             if ($response === null) {
                 return;
@@ -169,6 +185,21 @@ class SendWhatsAppNotification implements ShouldQueue
                 $exception = new RuntimeException('Protected customer notification delivery failed.');
             }
             $status = $exception instanceof RequestException ? $exception->response?->status() : null;
+            if ($posQuotation && $sendingToProvider) {
+                $unsupported = $notification->attachment_type === 'file' && in_array($status, [404, 405, 415, 501], true);
+                $ambiguous = ! $unsupported && ($status === null || $status >= 500);
+                $notification->update([
+                    'status' => 'failed', 'failed_at' => now(),
+                    'failure_reason' => match (true) {
+                        $unsupported => 'GOWA rejected the quotation document format or endpoint.',
+                        $ambiguous => 'GOWA did not confirm acceptance.',
+                        default => 'GOWA rejected this quotation message.',
+                    },
+                    'metadata' => array_merge($notification->metadata ?? [], ['uncertain' => $ambiguous, 'unsupported_document' => $unsupported]),
+                ]);
+
+                return;
+            }
             $notification->update(['status' => 'queued', 'failure_reason' => $this->safeFailure($exception)]);
 
             if ($status === 429 || $status === null || $status >= 500) {
@@ -176,6 +207,15 @@ class SendWhatsAppNotification implements ShouldQueue
             }
 
             $notification->update(['status' => 'failed', 'failed_at' => now()]);
+
+            return;
+        }
+
+        if ($posQuotation && blank(data_get($response, 'results.message_id'))) {
+            $notification->update([
+                'status' => 'failed', 'failed_at' => now(), 'failure_reason' => 'GOWA returned no message ID.',
+                'metadata' => array_merge($notification->metadata ?? [], ['uncertain' => true]),
+            ]);
 
             return;
         }
@@ -194,12 +234,37 @@ class SendWhatsAppNotification implements ShouldQueue
 
     public function failed(?Throwable $exception): void
     {
+        $notification = WhatsAppNotification::withoutGlobalScopes()->find($this->notificationId);
+        if ($notification && str_starts_with($notification->notification_type, 'pos_quotation_')) {
+            $uncertain = $notification->status === 'sending';
+            WhatsAppNotification::withoutGlobalScopes()->whereKey($this->notificationId)
+                ->where('status', $notification->status)->whereIn('status', ['queued', 'pending', 'sending'])
+                ->update([
+                    'status' => 'failed',
+                    'failed_at' => now(),
+                    'failure_reason' => $uncertain ? 'GOWA did not confirm acceptance.' : 'Quotation delivery exhausted its retries.',
+                    'metadata' => json_encode(array_merge($notification->metadata ?? [], ['uncertain' => $uncertain]), JSON_THROW_ON_ERROR),
+                ]);
+
+            return;
+        }
+
         WhatsAppNotification::withoutGlobalScopes()->whereKey($this->notificationId)
             ->whereIn('status', ['queued', 'pending', 'sending'])->update([
                 'status' => 'failed',
                 'failed_at' => now(),
                 'failure_reason' => $exception ? $this->safeFailure($exception) : 'WhatsApp delivery exhausted all retries.',
             ]);
+    }
+
+    private function quotationIsCurrent(WhatsAppNotification $notification): bool
+    {
+        $quote = Quotation::withoutGlobalScopes()->where('company_id', $notification->company_id)
+            ->where('branch_id', $notification->branch_id)->where('source_type', 'pos')
+            ->find(data_get($notification->metadata, 'quotation_id'));
+
+        return $quote && ! in_array($quote->effectiveStatus(), ['cancelled', 'expired'], true)
+            && in_array($notification->id, [$quote->whatsapp_text_id, $quote->whatsapp_pdf_id]);
     }
 
     private function credentialsAreCurrent(WhatsAppNotification $notification): bool

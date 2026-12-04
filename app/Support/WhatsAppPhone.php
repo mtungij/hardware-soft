@@ -22,4 +22,23 @@ final class WhatsAppPhone
 
         return $digits;
     }
+
+    public static function normalizeInternational(?string $phone): string
+    {
+        if (! preg_match('/^\+?[0-9 ()-]+$/D', trim((string) $phone))) {
+            throw new InvalidArgumentException(__('pos_quotations.invalid_phone'));
+        }
+
+        $digits = preg_replace('/[^0-9]/', '', $phone);
+        if (! str_starts_with(trim($phone), '+') && preg_match('/^0[67][0-9]{8}$/D', $digits)) {
+            return self::normalize($digits);
+        }
+
+        if (! preg_match('/^[1-9][0-9]{7,14}$/D', $digits)
+            || (str_starts_with($digits, '255') && ! preg_match('/^255[67][0-9]{8}$/D', $digits))) {
+            throw new InvalidArgumentException(__('pos_quotations.invalid_phone'));
+        }
+
+        return $digits;
+    }
 }

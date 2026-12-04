@@ -6,6 +6,7 @@ use App\Models\LocationPrice;
 use App\Models\Product;
 use App\Models\ProductUnitConversion;
 use App\Models\StockLocation;
+use Illuminate\Support\Collection;
 use Illuminate\Validation\ValidationException;
 
 class LocationPriceService
@@ -16,11 +17,6 @@ class LocationPriceService
             return $this->internalPriceFor($product, $location, $conversion)['price'];
         }
 
-        $column = match ($mode) {
-            'retail' => 'retail_price',
-            'wholesale' => 'wholesale_price',
-            default => throw new \InvalidArgumentException(__('application.unknown_price_mode_2ce65868')),
-        };
         $this->validateContext($product, $location, $conversion);
 
         $override = LocationPrice::query()
@@ -31,6 +27,23 @@ class LocationPriceService
             ->where('is_active', true)
             ->first();
 
+        return $this->salePrice($product, $mode, $conversion, $override);
+    }
+
+    public function saleOverrides(array $productIds, array $locationIds, int $companyId): Collection
+    {
+        return LocationPrice::query()->where('company_id', $companyId)
+            ->whereIn('product_id', $productIds)->whereIn('stock_location_id', $locationIds)
+            ->where('is_active', true)->get()->keyBy(fn ($price) => $price->product_id.':'.$price->stock_location_id.':'.$price->unit_key);
+    }
+
+    public function salePrice(Product $product, string $mode, ?ProductUnitConversion $conversion, ?LocationPrice $override): ?float
+    {
+        $column = match ($mode) {
+            'retail' => 'retail_price',
+            'wholesale' => 'wholesale_price',
+            default => throw new \InvalidArgumentException(__('application.unknown_price_mode_2ce65868')),
+        };
         if ($override && $override->{$column} !== null) {
             return (float) $override->{$column};
         }

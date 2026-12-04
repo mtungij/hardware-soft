@@ -206,11 +206,15 @@ class B2bQuotationService
 
     public function send(Quotation $quotation, User $staff): Quotation
     {
+        abort_if($quotation->isPos(), 404);
         $this->authorizeStaff($staff, $quotation->company_id, $quotation->branch_id, 'quotations.send');
         if (! in_array($quotation->status, ['draft', 'sent'], true)) {
             throw ValidationException::withMessages(['quotation' => __('application.only_draft_or_sent_quotations_can_be_sent_f7b0a748')]);
         }
-        $path = UiText::withLocale(app(WhatsAppLocalization::class)->language($quotation->company), fn () => $this->pdfs->quotation($quotation));
+        $language = $quotation->document_type === 'quotation'
+            ? app(QuotationDocumentService::class)->locale($quotation)
+            : app(WhatsAppLocalization::class)->language($quotation->company);
+        $path = UiText::withLocale($language, fn () => $this->pdfs->quotation($quotation, $language));
         $quotation->update(['status' => 'sent', 'sent_at' => $quotation->sent_at ?: now(), 'pdf_path' => $path]);
         $this->audit->record($quotation, 'quotation', 'sent', $staff);
         $quotation->loadMissing(['company', 'customer']);
@@ -218,17 +222,19 @@ class B2bQuotationService
         if ($setting?->enabled && $setting->categoryEnabled('quotations') && filled($quotation->customer->phone)) {
             $localization = app(WhatsAppLocalization::class);
             $document = $localization->get($quotation->company, 'b2b.'.($quotation->document_type === 'proforma' ? 'proforma_document' : 'quotation_document'));
-            $message = implode("\n\n", [
-                $localization->get($quotation->company, 'b2b.hello', ['name' => $quotation->customer->name]),
-                $localization->get($quotation->company, 'b2b.quotation_ready', ['document' => $document, 'reference' => $quotation->quotation_number, 'company' => $quotation->company->company_name]),
-                $localization->get($quotation->company, 'b2b.total').': TZS '.NumberFormatter::money($quotation->total_amount)."\n".$localization->get($quotation->company, 'b2b.valid_until').': '.$localization->date($quotation->company, $quotation->valid_until),
-                $localization->get($quotation->company, 'b2b.pdf_attached'),
-                $localization->get($quotation->company, 'b2b.thanks'),
-            ]);
+            $message = $quotation->document_type === 'quotation'
+                ? app(QuotationWhatsAppMessage::class)->caption($quotation, $language)
+                : implode("\n\n", [
+                    $localization->get($quotation->company, 'b2b.hello', ['name' => $quotation->customer->name]),
+                    $localization->get($quotation->company, 'b2b.quotation_ready', ['document' => $document, 'reference' => $quotation->quotation_number, 'company' => $quotation->company->company_name]),
+                    $localization->get($quotation->company, 'b2b.total').': TZS '.NumberFormatter::money($quotation->total_amount)."\n".$localization->get($quotation->company, 'b2b.valid_until').': '.$localization->date($quotation->company, $quotation->valid_until),
+                    $localization->get($quotation->company, 'b2b.pdf_attached'),
+                    $localization->get($quotation->company, 'b2b.thanks'),
+                ]);
             $this->notifications->afterCommit(fn (WhatsAppNotificationService $notifications) => $notifications->queuePhone(
                 $quotation->company, $setting, $quotation->customer->phone, 'quotations', 'quotation_sent',
                 'quotation:'.$quotation->id.':sent', $message, (int) $quotation->branch_id,
-                ['quotation_id' => $quotation->id], $path, 'file',
+                ['quotation_id' => $quotation->id, 'quotation_locale' => $language], $path, 'file',
             ));
         }
 
@@ -247,6 +253,7 @@ class B2bQuotationService
 
     public function markAcceptedOffline(Quotation $quotation, User $staff, string $reason): Quotation
     {
+        abort_if($quotation->isPos(), 404);
         $this->authorizeStaff($staff, (int) $quotation->company_id, (int) $quotation->branch_id, 'quotations.convert');
         if (blank(trim($reason))) {
             throw ValidationException::withMessages(['acceptance_reason' => __('application.record_how_the_customer_accepted_this_document_ee5c34b9')]);
@@ -274,6 +281,7 @@ class B2bQuotationService
     /** @param array<int, array<string, mixed>> $payments */
     public function convertToSale(Quotation $quotation, User $staff, int $stockLocationId, array $payments): Sale
     {
+        abort_if($quotation->isPos(), 404);
         $permission = $quotation->customer_purchase_request_id ? 'customer_requests.convert_to_sale' : 'quotations.convert';
         $this->authorizeStaff($staff, $quotation->company_id, $quotation->branch_id, $permission);
 
@@ -427,6 +435,7 @@ class B2bQuotationService
 
     private function customerDecision(Quotation $quotation, CustomerAccount $account, bool $accept, ?string $reason): Quotation
     {
+        abort_if($quotation->isPos(), 404);
         $quotation = DB::transaction(function () use ($quotation, $account, $accept, $reason): Quotation {
             $quotation = Quotation::withoutGlobalScope(CompanyScope::class)->with(['purchaseRequest', 'customer'])->lockForUpdate()->findOrFail($quotation->id);
             if ((int) $quotation->company_id !== (int) $account->company_id || (int) $quotation->customer_id !== (int) $account->customer_id) {

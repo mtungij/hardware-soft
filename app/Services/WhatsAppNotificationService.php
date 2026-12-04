@@ -143,6 +143,15 @@ class WhatsAppNotificationService
 
     public function retry(WhatsAppNotification $notification): bool
     {
+        if (str_starts_with($notification->notification_type, 'pos_quotation_')) {
+            return false;
+        }
+
+        return $this->retryNotification($notification);
+    }
+
+    private function retryNotification(WhatsAppNotification $notification): bool
+    {
         return DB::transaction(function () use ($notification): bool {
             $notification = WhatsAppNotification::withoutGlobalScopes()->where('company_id', $notification->company_id)->lockForUpdate()->findOrFail($notification->id);
             if (in_array($notification->status, ['sent', 'sending', 'cancelled'], true)) {
@@ -187,7 +196,7 @@ class WhatsAppNotificationService
             if ($ids === null || in_array($notification->id, $ids, true)) {
                 return;
             }
-            $this->retry($notification);
+            $this->retryNotification($notification);
         });
     }
 
@@ -227,7 +236,7 @@ class WhatsAppNotificationService
 
             // Refresh the eligibility timestamp while holding the row lock. A
             // concurrent recovery cannot dispatch again after this commit.
-            return $this->retry($notification) ? 'dispatched' : 'unverified';
+            return $this->retryNotification($notification) ? 'dispatched' : 'unverified';
         });
     }
 
@@ -248,7 +257,9 @@ class WhatsAppNotificationService
         ?string $idempotencyRecipientToken = null,
     ): WhatsAppNotification {
         try {
-            $phone = WhatsAppPhone::normalize($phone);
+            $phone = str_starts_with($notificationType, 'pos_quotation_')
+                ? WhatsAppPhone::normalizeInternational($phone)
+                : WhatsAppPhone::normalize($phone);
             $suppression = blank($setting->device_id)
                 ? 'Company WhatsApp Device ID is not configured.'
                 : ($setting->sending_paused ? 'WhatsApp sending is paused for this company.' : null);

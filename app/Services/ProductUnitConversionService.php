@@ -77,8 +77,16 @@ class ProductUnitConversionService
         return $conversion;
     }
 
-    public function resolveForSale(Product $product, ?int $conversionId): ?ProductUnitConversion
+    public function resolveForSale(Product $product, ?int $conversionId, bool $useLoaded = false): ?ProductUnitConversion
     {
+        if ($useLoaded && $conversionId && $product->relationLoaded('unitConversions')) {
+            $conversion = $product->unitConversions->firstWhere('id', $conversionId);
+            if ($conversion && $conversion->active && $conversion->can_sell && (int) $conversion->company_id === (int) $product->company_id) {
+                return $conversion->loadMissing('unit');
+            }
+            throw ValidationException::withMessages(['unit' => __('application.the_selected_product_unit_is_inactive_or_not_allowed_for_this_transaction_d0da7eca')]);
+        }
+
         return $this->resolve($product, $conversionId, 'can_sell');
     }
 

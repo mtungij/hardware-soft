@@ -109,7 +109,7 @@ test('unauthenticated manifest uses generic branding rather than the first compa
 test('layout and install button render the current company branding', function () {
     $this->company->update(['company_name' => 'BIN HUSSEIN TRADERS']);
     $brand = app(PwaBrandingService::class)->brand();
-    $this->get(route('dashboard'))->assertOk()
+    $this->withSession(['staff_locale' => 'en'])->get(route('dashboard'))->assertOk()
         ->assertSee('manifest.webmanifest?v='.$brand['version'], false)
         ->assertSee('Install BIN HUSSEIN TRADERS App');
     expect(Blade::render('<x-pwa-install-button />'))->toContain('This app will use BIN HUSSEIN TRADERS branding.');
@@ -119,7 +119,7 @@ test('service worker refreshes safely without caching tenant branding', function
     $worker = file_get_contents(public_path('sw.js'));
     $install = file_get_contents(resource_path('js/pwa-install.js'));
 
-    expect($worker)->toContain('hardex-pwa-v5', "key.startsWith('hardex-')", '/manifest.webmanifest',
+    expect($worker)->toContain('hardex-pwa-v6', "key.startsWith('hardex-')", '/manifest.webmanifest',
         '/pwa/brand-icon/', "cache: 'no-store'")
         ->and($worker)->not->toContain("'/pwa/manifest.json',\n    '/images")
         ->and($install)->toContain('workerRegistration.update()', 'refreshBranding',

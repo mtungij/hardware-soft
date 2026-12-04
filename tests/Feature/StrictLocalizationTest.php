@@ -260,7 +260,7 @@ test('quotation designs translate totals and template descriptions without trans
     $company = new Company(['company_name' => 'English Company Ltd']);
     $document = app(QuotationDocumentService::class)->sample($company);
     $html = app(QuotationDocumentService::class)->html($document, 'classic');
-    expect(strip_tags($html))->toContain('English Company Ltd', 'Jumla', 'Punguzo', 'Kodi')->not->toContain('Subtotal', 'Discount', 'Prepared By', 'Sample Branch');
+    expect(strip_tags($html))->toContain('English Company Ltd', 'Jumla', 'Punguzo', 'VAT')->not->toContain('Subtotal', 'Discount', 'Prepared By', 'Sample Branch');
     expect(QuotationTemplateRegistry::require('classic')['name'])->toBe('Ya Kawaida');
 });
 

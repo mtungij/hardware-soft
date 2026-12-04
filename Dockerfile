@@ -31,10 +31,14 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         git \
         libicu-dev \
+        libjpeg62-turbo-dev \
         libpng-dev \
+        libwebp-dev \
         libzip-dev \
+        supervisor \
         unzip \
         zip \
+    && docker-php-ext-configure gd --with-jpeg --with-webp \
     && docker-php-ext-install \
         bcmath \
         exif \
@@ -56,6 +60,7 @@ COPY --from=vendor --chown=www-data:www-data /app/vendor ./vendor
 COPY --from=frontend --chown=www-data:www-data /app/public/build ./public/build
 COPY --from=composer /usr/bin/composer /usr/bin/composer
 COPY docker/entrypoint.sh /usr/local/bin/hardex-entrypoint
+COPY docker/supervisord-sms.conf /etc/supervisor/hardex-sms.conf
 
 RUN chmod +x /usr/local/bin/hardex-entrypoint \
     && mkdir -p storage/framework/cache storage/framework/sessions storage/framework/views storage/logs bootstrap/cache \

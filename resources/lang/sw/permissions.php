@@ -1,6 +1,7 @@
 <?php
 
 return [
+    'p_4a50c74af38a' => 'Chapisha makadirio ya bei',
     'apply_discount' => 'Ruhusu Punguzo',
     'company_role_help' => 'Mabadiliko ya jukumu yanatumika kwa watumiaji wa kampuni yako pekee. Majukumu ya pamoja hunakiliwa yanapohifadhiwa kwa mara ya kwanza.',
     'p_7e68617cd6f7' => 'Fikia POS',

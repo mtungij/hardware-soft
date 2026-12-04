@@ -7,13 +7,22 @@ use App\Models\StockLocation;
 use App\Services\InventoryService;
 use App\Services\LocationPriceService;
 use App\Services\ProductUnitConversionService;
+use App\Services\PosQuotationService;
+use App\Services\PosQuotationDelivery;
+use App\Services\Sms\QuotationSmsDelivery;
+use App\Services\Sms\SmsGatewayService;
+use App\Services\Sms\SmsMessageFormatter;
+use App\Services\Sms\SmsPhoneNormalizer;
 use App\Support\InventorySettings;
 use App\Support\UiText;
 use Illuminate\Validation\ValidationException;
 
+use function Livewire\Volt\computed;
+use function Livewire\Volt\dehydrate;
 use function Livewire\Volt\layout;
 use function Livewire\Volt\mount;
 use function Livewire\Volt\state;
+use function Livewire\Volt\protect;
 
 layout('layouts.app');
 
@@ -56,19 +65,68 @@ state([
     'sale_success_message' => '',
 ]);
 
-mount(function (InventoryService $inventory) {
+state(['quote_name' => '', 'quote_phone' => '', 'quote_date' => '', 'quote_until' => '', 'quote_notes' => '', 'quote_format' => 'text']);
+state([
+    'quote_key' => '', 'quote_preview' => [], 'quote_feedback' => '', 'quote_saved_id' => null,
+    'pending_quote_id' => null, 'source_quote_id' => null, 'quote_reference' => '', 'quote_warnings' => [],
+    'quote_review' => [], 'reviewed_quote_token' => null,
+])->locked();
+
+state(['sms_phone' => '', 'sms_mode' => 'detailed']);
+state(['sms_key' => '', 'sms_previews' => [], 'sms_saved_id' => null, 'sms_feedback' => ''])->locked();
+
+$draftFields = protect(fn () => [
+    'cart', 'branch_id', 'stock_location_id', 'customer_id', 'sale_type', 'discount_mode', 'order_discount_type', 'order_discount_value',
+    'payments', 'notes', 'sale_date', 'backdate_confirmed', 'submission_token', 'source_quote_id', 'quote_reference',
+    'reviewed_quote_token', 'quote_warnings', 'auto_payment_amount', 'payment_amount_manually_edited',
+    'temporary_customer_name', 'temporary_customer_phone', 'project_name', 'vehicle_number', 'expected_payment_date', 'credit_notes',
+]);
+
+$draftKey = protect(fn () => 'pos-draft.'.auth()->user()->company_id.'.'.auth()->id());
+
+dehydrate(function () {
+    if (! request()->hasHeader('X-Livewire')) {
+        return;
+    }
+    if ($this->cart === []) {
+        session()->forget($this->draftKey());
+
+        return;
+    }
+    $draft = [];
+    foreach ($this->draftFields() as $field) {
+        $draft[$field] = $this->{$field};
+    }
+    session()->put($this->draftKey(), $draft);
+});
+
+mount(function (?int $quotation = null) {
     $this->sale_date = app(\App\Support\PosSaleDate::class)->today(auth()->user()->company_id);
-    $this->branch_id = (string) (auth()->user()->branch_id ?: Branch::where('code', 'MAIN')->value('id'));
-    $allowedLocations = collect(InventorySettings::allowedSaleLocationsForUser(auth()->user(), (int) $this->branch_id));
+    $this->branch_id = (string) (auth()->user()->branch_id ?: Branch::where('company_id', auth()->user()->company_id)->where('code', 'MAIN')->value('id'));
+    $allowedLocations = InventorySettings::posSaleLocations(auth()->user(), (int) $this->branch_id, provisionDispensing: true);
     $setting = InventorySettings::current();
 
     if ($allowedLocations->count() === 1 || ($setting->inventory_mode ?? 'multi_location') === 'single_location') {
-        $this->stock_location_id = (string) ($allowedLocations->first()?->id
-            ?? (! InventorySettings::warehouseEnabled() ? $inventory->getDispensingLocation((int) $this->branch_id)->id : ''));
+        $this->stock_location_id = (string) ($allowedLocations->first()?->id ?? '');
     }
 
     $this->quick_customer_branch_id = $this->branch_id;
     $this->submission_token = (string) str()->uuid();
+
+    $quotationId = filter_var($quotation ?? request()->query('quotation'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    if ($quotationId) {
+        $service = app(PosQuotationService::class);
+        $service->find(auth()->user(), $quotationId, 'quotations.convert');
+        foreach (session($this->draftKey(), []) as $field => $value) {
+            $this->{$field} = $value;
+        }
+        $this->pending_quote_id = $quotationId;
+        if ($this->cart) {
+            $this->dispatch('open-modal', 'replace-pos-cart');
+        } else {
+            $this->loadQuotation($service);
+        }
+    }
 });
 
 $canCreditSale = fn () => auth()->user()->can('create credit sales');
@@ -93,7 +151,8 @@ $updatedDiscountMode = function ($mode) {
 $updatedOrderDiscountValue = fn () => $this->syncDefaultPaymentAmount();
 $updatedOrderDiscountType = fn () => $this->syncDefaultPaymentAmount();
 
-$allowedSaleLocations = fn () => collect(InventorySettings::allowedSaleLocationsForUser(auth()->user(), (int) $this->branch_id));
+$posSaleLocations = computed(fn () => InventorySettings::posSaleLocations(auth()->user(), (int) $this->branch_id));
+$allowedSaleLocations = fn () => $this->posSaleLocations;
 
 $currentSaleLocation = function () {
     $locations = $this->allowedSaleLocations();
@@ -248,15 +307,25 @@ $updatedCart = function ($value = null, $key = null) {
         return;
     }
 
-    $selected = $this->stockByLocationForProduct((int) $item['product_id'])
+    $selected = $this->locationBalancesForProduct((int) $item['product_id'])
         ->firstWhere('id', (int) $item['stock_location_id']);
+    if (! $selected) {
+        $this->addError("cart.{$index}.stock_location_id", InventorySettings::posLocationError(
+            auth()->user(), (int) $this->branch_id, (int) $item['stock_location_id'],
+            $item['name'] ?? __('pos_quotations.cart_line', ['line' => $index + 1]),
+        ));
+
+        return;
+    }
     $factor = max(0.0001, (float) ($item['conversion_factor'] ?? 1));
     $available = ($item['uses_direct_conversion'] ?? false)
         ? (float) ($selected['stock'] ?? 0) / $factor
         : (float) ($selected['stock'] ?? 0) * $factor;
 
     if ((float) $value > $available) {
-        $this->addError("cart.{$index}.quantity", 'Quantity exceeds stock available at '.($item['stock_location_name'] ?? 'the selected location').'.');
+        $this->addError("cart.{$index}.quantity", __('pos_quotations.insufficient_stock', [
+            'product' => $item['name'] ?? __('pos_quotations.cart_line', ['line' => $index + 1]), 'location' => $selected['name'],
+        ]));
     } else {
         $this->resetErrorBag("cart.{$index}.quantity");
     }
@@ -326,7 +395,9 @@ $changeLineLocation = function (int $index, $locationId): void {
         ? $selected['stock'] / $conversionFactor
         : $selected['stock'] * $conversionFactor;
     if ((float) $this->cart[$index]['quantity'] > $available) {
-        $this->addError("cart.{$index}.quantity", 'Quantity exceeds stock available at '.$selected['name'].'.');
+        $this->addError("cart.{$index}.quantity", __('pos_quotations.insufficient_stock', [
+            'product' => $product->displayNameWithSize(), 'location' => $selected['name'],
+        ]));
     } else {
         $this->resetErrorBag(["cart.{$index}.quantity", "cart.{$index}.stock_location_id"]);
     }
@@ -366,7 +437,13 @@ $changeLineUnit = function (int $index, string $selection): void {
         $this->cart[$index]['uses_direct_conversion'] = false;
         $unitPrice = $this->priceForProduct($product, null, (int) ($item['stock_location_id'] ?? 0));
     } else {
-        $conversion = app(ProductUnitConversionService::class)->resolveForSale($product, (int) $selection);
+        try {
+            $conversion = app(ProductUnitConversionService::class)->resolveForSale($product, ctype_digit($selection) && (int) $selection > 0 ? (int) $selection : -1);
+        } catch (ValidationException) {
+            $this->addError("cart.{$index}.product_unit_conversion_id", __('pos_quotations.invalid_unit', ['product' => $product->displayNameWithSize()]));
+
+            return;
+        }
         $this->cart[$index]['product_unit_conversion_id'] = (string) $conversion->id;
         $this->cart[$index]['selling_unit_id'] = $conversion->unit_id;
         $this->cart[$index]['selling_unit'] = $conversion->unit?->short_name;
@@ -486,6 +563,13 @@ $addBarcode = function () {
 $removeItem = function (int $index) {
     unset($this->cart[$index]);
     $this->cart = array_values($this->cart);
+    if ($this->cart === []) {
+        $this->source_quote_id = null;
+        $this->quote_reference = '';
+        $this->quote_review = [];
+        $this->quote_warnings = [];
+        $this->reviewed_quote_token = null;
+    }
     $this->syncDefaultPaymentAmount();
 };
 
@@ -595,6 +679,10 @@ $quickAddCustomerFromWarning = function () {
 
 $resetCompletedSale = function () {
     $this->resetErrorBag();
+    $this->source_quote_id = null;
+    $this->quote_reference = '';
+    $this->reviewed_quote_token = null;
+    $this->quote_warnings = [];
     $this->sale_success_message = '';
     $this->search = '';
     $this->barcode = '';
@@ -624,6 +712,209 @@ $companyToday = fn (): string => app(\App\Support\PosSaleDate::class)->today(aut
 $canBackdate = fn (): bool => app(\App\Support\PosSaleDate::class)->canBackdate(auth()->user());
 $resetSaleDate = function (): void { $this->sale_date = $this->companyToday(); $this->backdate_confirmed = false; };
 $updatedSaleDate = function (): void { $this->backdate_confirmed = false; };
+
+$quotationDiscount = protect(fn () => ['mode' => $this->discount_mode, 'type' => $this->order_discount_type, 'value' => $this->order_discount_value]);
+
+$quotationSnapshot = protect(function (): array {
+    return app(PosQuotationService::class)->prepare(
+        auth()->user(), (int) $this->branch_id, $this->cart, $this->sale_type, $this->quotationDiscount(),
+        $this->stock_location_id ? (int) $this->stock_location_id : null,
+    );
+});
+
+$openQuote = function (PosQuotationService $service) {
+    abort_unless(auth()->user()->can('quotations.create'), 403);
+    $this->resetErrorBag(['quotation', 'quote_name', 'quote_phone', 'quote_until', 'quote_date', 'quote_format', 'quote_notes']);
+    $snapshot = $this->quotationSnapshot();
+    $customer = $service->customer(auth()->user(), (int) $this->branch_id, $this->customer_id ? (int) $this->customer_id : null);
+    $this->quote_name = $customer?->name ?? '';
+    $this->quote_phone = $customer?->phone ?? '';
+    $this->quote_date = $this->companyToday();
+    $this->quote_until = '';
+    $this->quote_notes = '';
+    $this->quote_format = config('gowa.quotation_documents') ? 'both' : 'text';
+    $this->quote_key = (string) str()->uuid();
+    $this->quote_preview = array_intersect_key($snapshot, array_flip(['items', 'total_amount', 'shortages']));
+    $this->quote_feedback = '';
+    $this->quote_saved_id = null;
+    $this->dispatch('open-modal', 'pos-quote');
+};
+
+$storeQuote = function (bool $send = false) {
+    $user = auth()->user();
+    abort_unless($user->can('quotations.create') && (! $send || $user->can('quotations.send')), 403);
+    $this->resetErrorBag(['quote_format', 'quotation']);
+    $service = app(PosQuotationService::class);
+    $quote = $this->quote_saved_id
+        ? $service->find($user, $this->quote_saved_id, 'quotations.create')
+        : $service->create(
+            $user, (int) $this->branch_id, $this->customer_id ? (int) $this->customer_id : null,
+            $this->cart, $this->sale_type, $this->quotationDiscount(),
+            ['quote_name' => $this->quote_name, 'quote_phone' => $this->quote_phone, 'quote_date' => $this->quote_date,
+                'quote_until' => $this->quote_until ?: null, 'quote_notes' => $this->quote_notes ?: null],
+            $this->quote_key, $this->stock_location_id ? (int) $this->stock_location_id : null,
+        );
+    $this->quote_saved_id = $quote->id;
+    $this->quote_feedback = __('pos_quotations.saved', ['number' => $quote->quotation_number]);
+
+    if ($send) {
+        try {
+            $status = app(PosQuotationDelivery::class)->send($user, $quote->id, $this->quote_format, $this->quote_key);
+            if ($status === 'failed') {
+                $this->addError('quote_format', __('pos_quotations.delivery_failed'));
+
+                return;
+            }
+            $this->quote_feedback .= ' '.__('pos_quotations.delivery_'.$status);
+        } catch (ValidationException $exception) {
+            foreach ($exception->errors() as $field => $messages) {
+                $this->addError($field, $messages[0]);
+            }
+
+            return;
+        } catch (Throwable $exception) {
+            report($exception);
+            $this->addError('quote_format', __('pos_quotations.delivery_error'));
+
+            return;
+        }
+    }
+
+    $this->dispatch('close-modal', 'pos-quote');
+};
+
+$openQuotationSms = function (PosQuotationService $quotations, SmsGatewayService $gateway, SmsMessageFormatter $formatter) {
+    $user = auth()->user();
+    abort_unless($user->can('sms.send') && $user->can('quotations.create') && $user->can('quotations.send'), 403);
+    $this->resetErrorBag(['sms_phone', 'sms_message', 'quotation']);
+    $this->sms_previews = [];
+    $this->sms_feedback = '';
+    $this->sms_key = (string) str()->uuid();
+    $this->sms_saved_id = null;
+    $this->dispatch('open-modal', 'quotation-sms');
+    $setting = $gateway->setting($user->company_id);
+    if (! $setting?->ready()) {
+        $this->addError('sms_phone', __('sms.unavailable'));
+
+        return;
+    }
+    $snapshot = $this->quotationSnapshot();
+    $customer = $quotations->customer($user, (int) $this->branch_id, $this->customer_id ? (int) $this->customer_id : null);
+    $this->sms_phone = $customer?->phone ?? $this->temporary_customer_phone;
+    foreach (['detailed', 'summary'] as $mode) {
+        $this->sms_previews[$mode] = $formatter->quotation($user->company, $setting, '', null, $snapshot, $mode);
+    }
+    $this->sms_mode = $this->sms_previews['detailed']['segments'] > config('sms.max_segments') ? 'summary' : 'detailed';
+};
+
+$sendQuotationSms = function (PosQuotationService $quotations, SmsGatewayService $gateway, SmsMessageFormatter $formatter, QuotationSmsDelivery $delivery) {
+    $user = auth()->user();
+    abort_unless($user->can('sms.send') && $user->can('quotations.create') && $user->can('quotations.send'), 403);
+    $this->resetErrorBag(['sms_phone', 'sms_message', 'quotation']);
+    $this->validate(['sms_phone' => 'required|string|max:40', 'sms_mode' => 'required|in:detailed,summary']);
+    $setting = $gateway->requireSettings($user->company_id);
+    $phone = SmsPhoneNormalizer::normalize($this->sms_phone);
+    $preview = $this->sms_previews[$this->sms_mode] ?? null;
+    abort_unless($preview, 403);
+    $gateway->validateMessage($preview['message']);
+
+    $pendingReference = ! $this->sms_saved_id;
+    $quote = $this->sms_saved_id ? $quotations->find($user, $this->sms_saved_id, 'quotations.send')
+        : $quotations->create($user, (int) $this->branch_id, $this->customer_id ? (int) $this->customer_id : null,
+            $this->cart, $this->sale_type, $this->quotationDiscount(),
+            ['quote_name' => $this->temporary_customer_name, 'quote_phone' => $phone, 'quote_date' => $this->companyToday()],
+            $this->sms_key, $this->stock_location_id ? (int) $this->stock_location_id : null, smsRecipient: true);
+    $this->sms_saved_id = $quote->id;
+    $reviewed = $formatter->saved($quote, $setting, $this->sms_mode, $pendingReference ? '' : null);
+    foreach (['detailed', 'summary'] as $mode) {
+        $this->sms_previews[$mode] = $formatter->saved($quote, $setting, $mode);
+    }
+    if ($reviewed['message'] !== $preview['message']) {
+        $this->addError('sms_message', __('sms.preview_changed'));
+
+        return;
+    }
+    $delivery->send($user, $quote->id, $phone, $this->sms_mode, $this->sms_key,
+        hash('sha256', $this->sms_previews[$this->sms_mode]['message']));
+    $this->sms_feedback = __('sms.queued_feedback');
+    $this->dispatch('close-modal', 'quotation-sms');
+};
+
+$cancelQuoteReplacement = function () {
+    $this->pending_quote_id = null;
+    $this->dispatch('close-modal', 'replace-pos-cart');
+};
+
+$loadQuotation = function (PosQuotationService $service) {
+    abort_unless($this->pending_quote_id, 404);
+    try {
+        $restored = $service->restore(auth()->user(), $this->pending_quote_id);
+    } catch (ValidationException $exception) {
+        $this->addError('quotation', $exception->validator->errors()->first());
+        $this->cancelQuoteReplacement();
+
+        return;
+    }
+    $quote = $restored['quote'];
+    $this->resetCompletedSale();
+    $this->branch_id = (string) $quote->branch_id;
+    unset($this->posSaleLocations);
+    $this->stock_location_id = (string) $restored['cart'][0]['stock_location_id'];
+    $this->customer_id = in_array(__('pos_quotations.customer_unavailable'), $restored['warnings'], true) ? '' : (string) $quote->customer_id;
+    $this->sale_type = $restored['pos_pricing']['sale_type'];
+    $this->cart = $restored['cart'];
+    $this->discount_mode = $restored['pos_pricing']['mode'];
+    $this->order_discount_type = $restored['pos_pricing']['type'];
+    $this->order_discount_value = (string) $restored['pos_pricing']['value'];
+    $this->notes = $quote->notes ?? '';
+    $this->temporary_customer_name = $quote->customer_id ? '' : ($quote->customer_name_snapshot ?? '');
+    $this->temporary_customer_phone = $quote->customer_id ? '' : $quote->recipient_phone;
+    $this->payments = [['payment_method' => \App\Services\PaymentMethodService::defaultValue(null, $quote->branch_id), 'amount' => '0', 'reference_number' => '']];
+    $this->source_quote_id = $quote->id;
+    $this->quote_reference = $quote->quotation_number;
+    $this->quote_warnings = $restored['warnings'];
+    $this->syncDefaultPaymentAmount();
+    $this->cancelQuoteReplacement();
+    $this->openQuotationReview($service);
+};
+
+$openQuotationReview = function (PosQuotationService $service) {
+    $quote = $service->find(auth()->user(), (int) $this->source_quote_id, 'quotations.convert');
+    $service->ensureOpen($quote);
+    $this->reviewed_quote_token = null;
+    $this->quote_review = $this->quotationSnapshot();
+    unset($this->quote_review['cart']);
+    $this->quote_review['saved'] = $quote->items()->orderBy('id')->limit(PosQuotationService::MAX_LINES)->get()
+        ->map(fn ($item) => $item->only(['product_id', 'product_name_snapshot', 'transaction_unit_id', 'transaction_unit_name_snapshot',
+            'stock_location_id', 'unit_price', 'transaction_quantity']))->all();
+    $this->quote_review['saved_total'] = $quote->total_amount;
+    $this->quote_review['saved_vat'] = $quote->tax_amount;
+    $this->quote_review['currency'] = $quote->currency_snapshot;
+    $this->quote_review['current_currency'] = auth()->user()->company?->currency ?: 'TZS';
+    $this->dispatch('open-modal', 'quotation-price-review');
+};
+
+$acceptQuotationReview = function (PosQuotationService $service) {
+    $quote = $service->find(auth()->user(), (int) $this->source_quote_id, 'quotations.convert');
+    $service->ensureOpen($quote);
+    $snapshot = $this->quotationSnapshot();
+    if (empty($this->quote_review) || $service->snapshotReviewToken($snapshot) !== $service->snapshotReviewToken($this->quote_review)) {
+        $this->openQuotationReview($service);
+        $this->addError('quotation_review', __('pos_quotations.review_required'));
+
+        return;
+    }
+    $this->reviewed_quote_token = $service->snapshotReviewToken($snapshot);
+    $this->cart = $snapshot['cart'];
+    foreach ($this->cart as $index => $row) {
+        foreach (['unit_price', 'tax_amount', 'discount_value'] as $field) {
+            $this->dispatch('money-input-updated', model: "cart.{$index}.{$field}", value: $row[$field]);
+        }
+    }
+    $this->resetErrorBag(['quotation_review', 'quotation', 'sale']);
+    $this->syncDefaultPaymentAmount();
+    $this->dispatch('close-modal', 'quotation-price-review');
+};
 
 $completeSale = function (InventoryService $inventory) {
     if ($this->processing) {
@@ -655,9 +946,9 @@ $completeSale = function (InventoryService $inventory) {
             'stock_location_id' => ['nullable', 'exists:stock_locations,id'],
             'customer_id' => ['nullable', 'exists:customers,id'],
             'cart' => ['required', 'array', 'min:1'],
-            'cart.*.product_id' => ['required', 'exists:products,id'],
+            'cart.*.product_id' => ['required', 'integer'],
             'cart.*.product_unit_conversion_id' => ['nullable', 'exists:product_unit_conversions,id'],
-            'cart.*.stock_location_id' => ['required', 'integer', 'exists:stock_locations,id'],
+            'cart.*.stock_location_id' => ['required', 'integer'],
             'cart.*.sale_type' => ['required', 'in:retail,wholesale'],
             'cart.*.quantity' => ['required', 'numeric', 'gt:0'],
             'discount_mode' => ['required', 'in:none,item,order'],
@@ -676,6 +967,21 @@ $completeSale = function (InventoryService $inventory) {
             'expected_payment_date' => ['nullable', 'date'],
             'credit_notes' => ['nullable', 'string', 'max:2000'],
         ]);
+
+        $locations = $this->allowedSaleLocations()->keyBy('id');
+        if ($this->stock_location_id && ! $locations->has((int) $this->stock_location_id)) {
+            throw ValidationException::withMessages(['stock_location_id' => __('application.you_are_not_authorised_to_sell_from_this_location_255677d6')]);
+        }
+        foreach ($this->cart as $index => $item) {
+            $locationId = (int) $item['stock_location_id'];
+            if (! $locations->has($locationId)) {
+                $product = Product::query()->where('company_id', auth()->user()->company_id)->find($item['product_id']);
+                throw ValidationException::withMessages(["cart.{$index}.stock_location_id" => InventorySettings::posLocationError(
+                    auth()->user(), (int) $this->branch_id, $locationId,
+                    $product?->displayNameWithSize() ?? __('pos_quotations.cart_line', ['line' => $index + 1]),
+                )]);
+            }
+        }
 
         if ($this->discount_mode !== 'none' && ! $this->canApplyDiscount()) {
             throw ValidationException::withMessages(['discount_mode' => __('application.you_are_not_authorized_to_apply_discounts_ba8e3486')]);
@@ -710,6 +1016,10 @@ $completeSale = function (InventoryService $inventory) {
             return;
         }
 
+        if ($this->source_quote_id && ! $this->reviewed_quote_token) {
+            throw ValidationException::withMessages(['quotation' => __('pos_quotations.review_required')]);
+        }
+
         $sale = $inventory->completeSale(
             $this->cart,
             $this->payments,
@@ -734,6 +1044,8 @@ $completeSale = function (InventoryService $inventory) {
                 'type' => $this->order_discount_type,
                 'value' => $this->order_discount_value,
             ],
+            sourceQuotationId: $this->source_quote_id,
+            quotationReview: $this->reviewed_quote_token,
         );
 
         $showReceipt = (bool) InventorySettings::current()->show_receipt_after_sale;
@@ -787,6 +1099,36 @@ $completeSale = function (InventoryService $inventory) {
     @endphp
 
     <x-page-header title="{{ __('application.pos_sales_450223da') }}" description="{{ __('application.build_one_sale_from_any_authorised_selling_location_7444c542') }}" :breadcrumbs="['Dashboard' => route('dashboard'), 'POS Sales' => null]" />
+
+    @if ($quote_feedback)
+        <div role="status" class="mb-4 rounded-lg bg-emerald-50 p-3 text-sm font-bold text-emerald-900 dark:bg-emerald-950 dark:text-emerald-100">
+            {{ $quote_feedback }}
+            @if ($quote_saved_id && auth()->user()->can('quotations.view'))
+                <a href="{{ route('quotations.show', $quote_saved_id) }}" wire:navigate class="underline">{{ __('application.view_69bd4ef9') }}</a>
+            @endif
+        </div>
+    @endif
+    @if($sms_feedback)
+        <div role="status" class="mb-4 rounded-xl bg-blue-50 p-3 text-sm font-bold text-blue-900 dark:bg-slate-800 dark:text-blue-200">
+            {{ $sms_feedback }}
+            @if($sms_saved_id && auth()->user()->can('quotations.view'))
+                <a href="{{ route('quotations.show', $sms_saved_id) }}" wire:navigate class="underline">{{ __('sms.details') }}</a>
+            @endif
+        </div>
+    @endif
+    @error('quotation') <div role="alert" class="mb-4 rounded-lg bg-red-50 p-3 text-sm text-red-900 dark:bg-red-950 dark:text-red-100">{{ $message }}</div> @enderror
+    @if ($source_quote_id)
+        <section class="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:bg-amber-950 dark:text-amber-100">
+            <p class="font-bold">{{ $quote_reference }}</p>
+            @foreach (array_unique(array_merge($quote_warnings, $quote_review['shortages'] ?? [])) as $warning)
+                <p>{{ $warning }}</p>
+            @endforeach
+            <div class="mt-2 flex flex-wrap items-center gap-2">
+                <button type="button" wire:click="openQuotationReview" wire:loading.attr="disabled" class="rounded-lg border px-3 py-2 font-bold">{{ __('pos_quotations.review_action') }}</button>
+                @if ($reviewed_quote_token)<span>{{ __('pos_quotations.reviewed') }}</span>@endif
+            </div>
+        </section>
+    @endif
 
     @if ($sale_success_message)
         <div role="status" aria-live="polite" class="mb-5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-semibold text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">{{ $sale_success_message }}</div>
@@ -957,7 +1299,7 @@ $completeSale = function (InventoryService $inventory) {
             </div>
         </div>
 
-        <x-card title="{{ __('application.cart_payment_66e3b030') }}" class="xl:sticky xl:top-24 xl:max-h-[calc(100vh-7rem)] xl:overflow-y-auto">
+        <x-card :title="__('application.cart_payment_66e3b030')" class="xl:sticky xl:top-24 xl:max-h-[calc(100vh-7rem)] xl:overflow-y-auto">
             <div class="space-y-3">
                 <div class="flex gap-2">
                     <select wire:model="customer_id" class="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-navy-950">
@@ -1178,6 +1520,20 @@ $completeSale = function (InventoryService $inventory) {
                 </div>
 
                 @error('sale') <p class="text-sm font-semibold text-red-600">{{ $message }}</p> @enderror
+                @if(auth()->user()->can('sms.send') && auth()->user()->can('quotations.send') && auth()->user()->can('quotations.create'))
+                    <button type="button" data-testid="pos-sms-action" wire:click="openQuotationSms" wire:loading.attr="disabled" @disabled($cart === []) class="rounded-xl bg-blue-700 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">
+                        {{ __('sms.send') }}
+                    </button>
+                @endif
+                @can('quotations.create')
+                    <button type="button" data-testid="open-pos-quote" wire:click="openQuote" wire:loading.attr="disabled"
+                        @disabled(!$cart || $processing)
+                        class="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-3 text-center font-black text-white hover:bg-emerald-800 disabled:opacity-50">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" class="h-5 w-5 shrink-0" aria-hidden="true"><path d="M20.5 11.8a8.5 8.5 0 0 1-12.7 7.4L3 20.5l1.3-4.7a8.5 8.5 0 1 1 16.2-4Z"/><path d="m9 8-1.1.5c-.6.4 0 2.6 1.4 4.1s3.7 2.2 4.2 1.6l.7-1-2-1.2-.7.6c-.7-.3-1.4-1-1.7-1.6l.5-.7L9 8Z" fill="currentColor" stroke-width="1"/></svg>
+                        <span wire:loading.remove wire:target="openQuote">{{ __('pos_quotations.button') }}</span>
+                        <span wire:loading wire:target="openQuote">{{ __('pos_quotations.working') }}</span>
+                    </button>
+                @endcan
                 <button
                     type="button"
                     wire:click="completeSale"
@@ -1206,6 +1562,11 @@ $completeSale = function (InventoryService $inventory) {
             <span>TZS {{ \App\Support\NumberFormatter::money($this->grandTotal()) }}</span>
         </button>
     </div>
+
+    @if(auth()->user()->can('sms.send') && auth()->user()->can('quotations.send') && auth()->user()->can('quotations.create'))
+        @include('livewire.quotations.sms-modal')
+    @endif
+    @include('livewire.pos.quotation-modals')
 
     <x-modal name="unassigned-credit-warning" maxWidth="2xl">
         <div class="border-b border-slate-200 px-5 py-4 dark:border-slate-800">

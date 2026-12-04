@@ -5,8 +5,10 @@ use App\Support\QuotationTemplateRegistry;
 
 use function Livewire\Volt\computed;
 use function Livewire\Volt\layout;
+use function Livewire\Volt\state;
 
 layout('layouts.app');
+state(['confirmation' => ''])->locked();
 
 $company = computed(fn () => Company::findOrFail(auth()->user()->company_id));
 $setDefault = function (string $key): void {
@@ -15,30 +17,46 @@ $setDefault = function (string $key): void {
     $template = QuotationTemplateRegistry::require($key);
     Company::findOrFail($user->company_id)->update(['quotation_template_key' => $template['key']]);
     unset($this->company);
-    session()->flash('success', $template['name'].' is now your default quotation template.');
+    $this->confirmation = __('quotation_document.default_saved', ['template' => $template['name']]);
 };
 ?>
 <div>
-    <x-page-header title="{{ __('application.quotation_templates_192df021') }}" description="{{ __('application.choose_a_presentation_for_your_next_quotation_313de5fa') }}" :breadcrumbs="['Settings' => route('settings.index'), 'Document Templates' => null, 'Quotation Templates' => null]" />
-    <div class="mb-6 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-navy-950">
-        <p class="text-xs font-bold uppercase tracking-widest text-slate-500">{{ $this->company->company_name }}</p>
-        <h2 class="mt-1 text-xl font-black">{{ __('application.current_default_6de293fe') }} {{ QuotationTemplateRegistry::saved($this->company->quotation_template_key)['name'] }}</h2>
-        <p class="mt-2 text-sm text-slate-500">{{ __('application.preview_a_design_then_set_it_as_your_default_previously_saved_quotations_ke_978a3eff') }}</p>
+    <x-page-header :title="__('quotation_document.edition')" :description="__('quotation_document.intro')"
+        :breadcrumbs="[__('application.settings_c7f73bb5') => route('settings.index'), __('quotation_document.edition') => null]" />
+    @php($current = QuotationTemplateRegistry::saved($this->company->quotation_template_key))
+    <div class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-700 dark:bg-navy-950">
+        <strong class="min-w-0 break-words text-sm">{{ $this->company->company_name }}</strong>
+        <p class="text-sm text-slate-600 dark:text-slate-300">{{ __('quotation_document.selected') }} <strong class="ml-1">{{ $current['name'] }}</strong></p>
     </div>
+    @if ($confirmation)<p role="status" class="mb-4 text-sm font-semibold text-emerald-700 dark:text-emerald-300">{{ $confirmation }}</p>@endif
     @error('quotation_template_key')<p role="alert" class="mb-4 text-red-600">{{ $message }}</p>@enderror
-    <div class="grid gap-6 sm:grid-cols-2 xl:grid-cols-3">
+    <div class="grid auto-rows-fr grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
         @foreach (QuotationTemplateRegistry::all() as $template)
-            @php($selected = QuotationTemplateRegistry::saved($this->company->quotation_template_key)['key'] === $template['key'])
-            <article wire:key="template-{{ $template['key'] }}" class="overflow-hidden rounded-2xl border {{ $selected ? 'border-build-orange ring-2 ring-build-orange' : 'border-slate-200 dark:border-slate-700' }} bg-white shadow-sm dark:bg-navy-950">
-                <a href="{{ route('settings.quotation-templates.preview', $template['key']) }}" target="_blank" rel="noopener" class="block bg-slate-100 p-5">
-                    <img src="{{ asset($template['preview']) }}" alt="{{ $template['name'] }} quotation preview" loading="lazy" width="360" height="509" class="mx-auto w-full max-w-xs border border-slate-200 bg-white shadow-md">
+            @php($selected = $current['key'] === $template['key'])
+            @php($preview = route('settings.quotation-templates.preview', $template['key']))
+            <article wire:key="template-{{ $template['key'] }}" data-template="{{ $template['key'] }}"
+                @class(['flex min-w-0 flex-col overflow-hidden rounded-2xl border bg-white shadow-sm dark:bg-navy-950',
+                    'border-build-orange ring-1 ring-build-orange' => $selected, 'border-slate-200 dark:border-slate-700' => !$selected])>
+                <a href="{{ $preview }}" target="_blank" rel="noopener" aria-label="{{ __('quotation_document.preview') }} {{ $template['name'] }}"
+                    class="relative block overflow-hidden bg-slate-100 px-3 pt-4 dark:bg-slate-800">
+                    <div class="mx-auto h-[25rem] max-w-[18rem] overflow-hidden rounded-t-lg border border-slate-200 bg-white shadow-sm dark:border-slate-600">
+                        <iframe title="{{ $template['name'] }} · {{ __('quotation_document.sample') }}" loading="lazy" sandbox="allow-same-origin" aria-hidden="true" tabindex="-1"
+                            src="{{ route('settings.quotation-templates.preview', ['template' => $template['key'], 'card' => 1]) }}"
+                            class="pointer-events-none h-full w-full border-0 bg-white"></iframe>
+                    </div>
                 </a>
-                <div class="p-5">
-                    <div class="flex flex-wrap items-center justify-between gap-2"><h3 class="text-lg font-black">{{ $template['name'] }}</h3>@if ($selected)<span class="badge-success">{{ __('application.current_default_4218af6b') }}</span>@endif</div>
-                    <p class="mt-2 min-h-12 text-sm text-slate-500">{{ $template['description'] }}</p>
-                    <div class="mt-4 flex flex-wrap gap-3">
-                        <a href="{{ route('settings.quotation-templates.preview', $template['key']) }}" target="_blank" rel="noopener" class="rounded-xl border border-slate-200 px-4 py-2 text-sm font-bold dark:border-slate-700">{{ __('application.preview_f1fbb2b4') }}</a>
-                        <button wire:click="setDefault('{{ $template['key'] }}')" wire:loading.attr="disabled" @disabled($selected) class="rounded-xl bg-build-orange px-4 py-2 text-sm font-bold text-white disabled:opacity-50">{{ $selected ? __('terminology.selected_9a976fc2') : __('terminology.set_as_default_344efdbc') }}</button>
+                <div class="flex flex-1 flex-col p-4">
+                    <div class="flex flex-wrap items-start justify-between gap-2">
+                        <h2 class="text-base font-black">{{ $template['name'] }}</h2>
+                        @if ($selected)<span class="badge-success">{{ __('quotation_document.selected') }}</span>@endif
+                    </div>
+                    <p class="mb-4 mt-2 flex-1 text-sm text-slate-600 dark:text-slate-300">{{ $template['description'] }}</p>
+                    <div class="flex flex-wrap gap-2">
+                        <a href="{{ $preview }}" target="_blank" rel="noopener" class="rounded-lg border border-slate-200 px-3 py-2 text-sm font-bold dark:border-slate-700">{{ __('quotation_document.preview') }}</a>
+                        @unless ($selected)
+                            <button type="button" wire:click="setDefault('{{ $template['key'] }}')" wire:loading.attr="disabled" wire:target="setDefault"
+                                class="rounded-lg bg-build-orange px-3 py-2 text-sm font-bold text-white disabled:opacity-50">{{ __('quotation_document.set_default') }}</button>
+                        @endunless
                     </div>
                 </div>
             </article>

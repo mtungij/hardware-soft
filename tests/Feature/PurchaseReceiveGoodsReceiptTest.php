@@ -509,3 +509,80 @@ test('purchase receiving honors the selected custom warehouse instead of the res
     expect($receipt->stock_location_id)->toBe($warehouse->id)
         ->and($receipt->items()->firstOrFail()->stock_location_id)->toBe($warehouse->id);
 });
+
+test('stock projection preserves purchase landed costs', function () {
+    if (DB::getDriverName() !== 'mysql') {
+        $this->markTestSkipped('MySQL stock projection test.');
+    }
+
+    [$purchase, $item] = grnPurchase(
+        $this->branch, $this->admin, 100
+    );
+
+    $item->update([
+        'purchase_conversion_factor' => 1,
+        'cost_price' => 15000,
+        'line_total' => 1500000,
+    ]);
+
+    $purchase->update([
+        'total_amount' => 1500000,
+        'balance_amount' => 1500000,
+    ]);
+
+    app(PurchaseCostBreakdownService::class)
+        ->ensureDefaultTypes($purchase->company_id);
+
+    $transport = PurchaseCostType::where(
+        'name', 'Transportation'
+    )->firstOrFail();
+
+    $inventory = app(InventoryService::class);
+
+    $receipt = $inventory->receivePurchase(
+        $purchase,
+        [
+            $item->id => [
+                'quantity' => 100,
+                'stock_location_id' => $this->location->id,
+            ],
+        ],
+        today()->toDateString(),
+        $this->admin->id,
+        header: [
+            'additional_costs' => [
+                [
+                    'type_id' => $transport->id,
+                    'amount' => '200000',
+                ],
+            ],
+        ],
+    );
+
+    $balance = DB::table('stock_balances')
+        ->where('company_id', $purchase->company_id)
+        ->where('branch_id', $this->branch->id)
+        ->where('stock_location_id', $this->location->id)
+        ->where('product_id', $item->product_id)
+        ->first();
+
+    expect($balance)->not->toBeNull()
+        ->and((float) $balance->signed_quantity)->toBe(100.0)
+        ->and((float) $balance->incoming_quantity)->toBe(100.0)
+        ->and((float) $balance->incoming_value)->toBe(1700000.0)
+        ->and((float) $balance->acquisition_quantity)->toBe(100.0)
+        ->and((float) $balance->acquisition_value)->toBe(1700000.0)
+        ->and((int) $balance->movement_count)->toBe(1)
+        ->and((float) $receipt->landed_total)->toBe(1700000.0)
+        ->and((float) $purchase->fresh()->balance_amount)->toBe(1500000.0)
+        ->and($inventory->getProductStock(
+            $item->product_id,
+            $this->location->id,
+            $this->branch->id
+        ))->toBe(100.0)
+        ->and($inventory->getAverageCost(
+            $item->product_id,
+            $this->location->id,
+            $this->branch->id
+        ))->toBe(17000.0);
+});

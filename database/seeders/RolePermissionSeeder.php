@@ -138,10 +138,15 @@ class RolePermissionSeeder extends Seeder
             Permission::query()->firstOrCreate(['name' => $permissionName, 'guard_name' => $this->guard]);
         }
 
+        $smsPermissions = ['sms.settings.view', 'sms.settings.manage', 'sms.test', 'sms.send', 'sms.logs.view', 'sms.logs.retry'];
+        foreach ($smsPermissions as $permissionName) {
+            Permission::query()->firstOrCreate(['name' => $permissionName, 'guard_name' => $this->guard]);
+        }
+
         $b2bPermissions = [
             'sales.backdate',
             'customer_requests.view', 'customer_requests.review', 'customer_requests.create_quotation', 'customer_requests.convert_to_sale',
-            'quotations.view', 'quotations.create', 'quotations.edit', 'quotations.send', 'quotations.cancel', 'quotations.convert',
+            'quotations.view', 'quotations.create', 'quotations.print', 'quotations.edit', 'quotations.send', 'quotations.cancel', 'quotations.convert',
             'invoices.view', 'invoices.send', 'invoices.export',
             'payment_methods.view', 'payment_methods.manage',
             'additional_charge_types.view', 'additional_charge_types.manage', 'commercial_charges.apply',
@@ -241,7 +246,7 @@ class RolePermissionSeeder extends Seeder
 
         $this->newTemplateRole('Cashier')?->syncPermissions([
             'customer_requests.view', 'customer_requests.review', 'customer_requests.create_quotation', 'customer_requests.convert_to_sale',
-            'quotations.view', 'quotations.create', 'quotations.send', 'quotations.convert', 'invoices.view',
+            'quotations.view', 'quotations.create', 'quotations.print', 'quotations.send', 'quotations.convert', 'invoices.view',
             'view dashboard',
             'dashboard.view',
             'dashboard.sales_summary',
@@ -353,6 +358,11 @@ class RolePermissionSeeder extends Seeder
 
         $this->newTemplateRole('Super Admin')?->givePermissionTo($whatsAppPermissions);
         $this->newTemplateRole('Admin')?->givePermissionTo($whatsAppPermissions);
+
+        $this->newTemplateRole('Super Admin')?->givePermissionTo($smsPermissions);
+        $this->newTemplateRole('Admin')?->givePermissionTo($smsPermissions);
+        $this->newTemplateRole('Manager')?->revokePermissionTo(['sms.settings.view', 'sms.settings.manage', 'sms.test']);
+        $this->newTemplateRole('Cashier')?->givePermissionTo('sms.send');
 
         // Existing templates and company roles are never modified, including empty roles.
 

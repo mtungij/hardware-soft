@@ -23,8 +23,10 @@ use App\Models\User;
 use App\Support\AuthorizationScope;
 use App\Support\InventorySettings;
 use App\Support\NumberFormatter;
+use App\Support\PosDiscount;
 use App\Support\PosSaleDate;
 use App\Support\UiText;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
@@ -49,6 +51,28 @@ class InventoryService
         return $this->resolveLocation($branchId, false, $locationId);
     }
 
+    public function findDispensingLocation(int $companyId, int $branchId): ?StockLocation
+    {
+        $locations = StockLocation::query()->where('company_id', $companyId)->where('branch_id', $branchId);
+
+        return $this->preferredInventoryLocation($this->dispensingSaleLocations($locations), $companyId);
+    }
+
+    private function dispensingSaleLocations(Builder $locations): Builder
+    {
+        return $locations->where('status', 'active')->where('is_active', true)->where('can_receive_stock', true)
+            ->where(fn ($query) => $query->where('type', 'dispensing')->orWhere('is_dispensing_location', true))
+            ->sellable();
+    }
+
+    private function preferredInventoryLocation(Builder $valid, int $companyId): ?StockLocation
+    {
+        $locationId = Setting::query()->where('company_id', $companyId)->value('default_stock_location_id');
+
+        return ($locationId ? (clone $valid)->find($locationId) : null)
+            ?? $valid->orderByDesc('is_default')->orderBy('id')->first();
+    }
+
     private function resolveLocation(int $branchId, bool $warehouse, ?int $locationId): StockLocation
     {
         return DB::transaction(function () use ($branchId, $warehouse, $locationId) {
@@ -57,19 +81,13 @@ class InventoryService
             $locations = StockLocation::query()->where('company_id', $branch->company_id)->where('branch_id', $branchId);
             $valid = $warehouse
                 ? (clone $locations)->warehouseReceiving()
-                : (clone $locations)->where('status', 'active')->where('is_active', true)->where('can_receive_stock', true)
-                    ->where(fn ($query) => $query->where('type', 'dispensing')->orWhere('is_dispensing_location', true))
-                    ->where('can_sell', true)->where('is_sellable', true);
+                : $this->dispensingSaleLocations(clone $locations);
 
             if ($locationId !== null) {
                 return $this->selectInventoryLocation($branchId, $warehouse, $locationId);
             }
 
-            $locationId ??= Setting::query()->where('company_id', $branch->company_id)->value('default_stock_location_id');
-            if ($locationId && $location = (clone $valid)->whereKey($locationId)->first()) {
-                return $location;
-            }
-            if ($location = $valid->orderByDesc('is_default')->orderBy('id')->first()) {
+            if ($location = $this->preferredInventoryLocation($valid, (int) $branch->company_id)) {
                 return $location;
             }
 
@@ -154,6 +172,14 @@ class InventoryService
             ->pluck('signed_quantity', 'product_id')
             ->map(fn ($quantity) => (float) $quantity)
             ->all();
+    }
+
+    public function quotationStock(int $companyId, int $branchId, array $productIds, array $locationIds): array
+    {
+        return StockMovement::query()->where('company_id', $companyId)->where('branch_id', $branchId)
+            ->whereIn('product_id', $productIds)->whereIn('stock_location_id', $locationIds)
+            ->select('product_id', 'stock_location_id')->selectSignedQuantity()->groupBy('product_id', 'stock_location_id')
+            ->toBase()->get()->mapWithKeys(fn ($row) => [$row->product_id.':'.$row->stock_location_id => (float) $row->signed_quantity])->all();
     }
 
     public function getProductTotalStock(int $productId, int $branchId): float
@@ -514,17 +540,33 @@ class InventoryService
      * @param  array<int, array<string, mixed>>  $cart
      * @param  array<int, array<string, mixed>>  $payments
      */
-    public function completeSale(array $cart, array $payments, ?int $customerId, int $stockLocationId, int $branchId, int $createdBy, ?string $notes = null, bool $overrideCreditLimit = false, array $creditDetails = [], ?string $idempotencyKey = null, bool $useApprovedSnapshotPrices = false, array $additionalCharges = [], array $discountDetails = [], array $dateDetails = []): Sale
+    public function completeSale(array $cart, array $payments, ?int $customerId, int $stockLocationId, int $branchId, int $createdBy, ?string $notes = null, bool $overrideCreditLimit = false, array $creditDetails = [], ?string $idempotencyKey = null, bool $useApprovedSnapshotPrices = false, array $additionalCharges = [], array $discountDetails = [], array $dateDetails = [], ?int $sourceQuotationId = null, ?string $quotationReview = null): Sale
     {
-        return DB::transaction(function () use ($cart, $payments, $customerId, $stockLocationId, $branchId, $createdBy, $notes, $creditDetails, $idempotencyKey, $useApprovedSnapshotPrices, $additionalCharges, $discountDetails, $dateDetails) {
+        return DB::transaction(function () use ($cart, $payments, $customerId, $stockLocationId, $branchId, $createdBy, $notes, $creditDetails, $idempotencyKey, $useApprovedSnapshotPrices, $additionalCharges, $discountDetails, $dateDetails, $sourceQuotationId, $quotationReview) {
             if ($cart === []) {
                 throw ValidationException::withMessages(['cart' => __('application.cart_is_required_126fe8e3')]);
+            }
+
+            $quotation = null;
+            $vatEnabled = true;
+            if ($sourceQuotationId !== null) {
+                abort_if($useApprovedSnapshotPrices, 403);
+                $cashier = User::withoutGlobalScopes()->findOrFail($createdBy);
+                abort_unless($cashier->can('sales.create') && $cashier->canAccessBranch($branchId), 403);
+                $posQuotes = app(PosQuotationService::class);
+                $quotation = $posQuotes->find($cashier, $sourceQuotationId, 'quotations.convert', lock: true);
+                abort_unless((int) $quotation->branch_id === $branchId, 403);
+                $posQuotes->ensureOpen($quotation);
+                $posQuotes->customer($cashier, $branchId, $customerId);
+                $vatEnabled = (bool) $posQuotes->settings($cashier->company_id)->tax_enabled;
             }
 
             $preferredLocation = StockLocation::query()->whereKey($stockLocationId)->lockForUpdate()->firstOrFail();
             $companyId = (int) $preferredLocation->company_id;
             $cashier = User::withoutGlobalScope(CompanyScope::class)->where('company_id', $companyId)->findOrFail($createdBy);
             abort_unless($cashier->can('sales.create') && $cashier->canAccessBranch($branchId), 403);
+            abort_if($quotation && (int) $quotation->company_id !== $companyId, 403);
+
             $discountMode = $discountDetails === [] ? 'legacy' : (string) ($discountDetails['mode'] ?? 'none');
             if (! in_array($discountMode, ['legacy', 'none', 'item', 'order'], true)) {
                 throw ValidationException::withMessages(['discount_mode' => __('application.the_selected_discount_mode_is_invalid_f5a9fc18')]);
@@ -552,6 +594,8 @@ class InventoryService
                     ->first();
 
                 if ($existingSale) {
+                    abort_unless($sourceQuotationId === ($existingSale->source_quotation_id === null ? null : (int) $existingSale->source_quotation_id), 409);
+
                     return $existingSale;
                 }
             }
@@ -628,10 +672,13 @@ class InventoryService
                     ->where('company_id', $companyId)
                     ->whereKey($row['product_id'] ?? null)
                     ->lockForUpdate()
-                    ->firstOrFail();
+                    ->first();
 
+                if (! $product) {
+                    throw ValidationException::withMessages(['cart' => __('pos_quotations.product_unavailable', ['line' => $index + 1])]);
+                }
                 if ($product->status !== 'active') {
-                    throw ValidationException::withMessages(['cart' => $product->displayNameWithSize().' is inactive.']);
+                    throw ValidationException::withMessages(['cart' => __('pos_quotations.product_inactive', ['product' => $product->displayNameWithSize()])]);
                 }
 
                 $quantity = (float) ($row['quantity'] ?? 0);
@@ -674,7 +721,7 @@ class InventoryService
                 }
                 $taxPerUnit = ($discountMode === 'legacy' || $useApprovedSnapshotPrices)
                     ? (float) ($row['tax_amount'] ?? 0)
-                    : $this->saleTaxPerUnit($product, $unitPrice);
+                    : ($vatEnabled ? $this->saleTaxPerUnit($product, $unitPrice) : 0.0);
                 if ($taxPerUnit < 0) {
                     throw ValidationException::withMessages(["cart.{$index}.tax_amount" => __('application.tax_per_unit_cannot_be_negative_6eda27da')]);
                 }
@@ -747,9 +794,7 @@ class InventoryService
 
                 $gross = round($quantity * $unitPrice, 2);
                 $itemDiscount = $discountMode === 'item'
-                    ? ($itemDiscountType === 'percentage'
-                        ? round(((int) round($gross * 100)) * $itemDiscountValue / 100) / 100
-                        : ((int) round($itemDiscountValue * 100)) / 100)
+                    ? PosDiscount::amount($gross, $itemDiscountType, $itemDiscountValue)
                     : $quantity * $discountPerUnit;
                 if ($itemDiscount > $gross) {
                     throw ValidationException::withMessages(["cart.{$index}.discount_value" => __('application.the_item_discount_cannot_exceed_the_line_subtotal_2c71d1c5')]);
@@ -769,7 +814,9 @@ class InventoryService
                 $requestedByLocation[$stockKey] = ($requestedByLocation[$stockKey] ?? 0) + $baseQuantity;
 
                 if ($requestedByLocation[$stockKey] > $available) {
-                    throw ValidationException::withMessages(["cart.{$index}.quantity" => $product->displayNameWithSize().' quantity exceeds available stock at '.InventorySettings::stockLocationLabel($location).'.']);
+                    throw ValidationException::withMessages(["cart.{$index}.quantity" => __('pos_quotations.insufficient_stock', [
+                        'product' => $product->displayNameWithSize(), 'location' => InventorySettings::stockLocationLabel($location),
+                    ])]);
                 }
 
                 $lineTotal = $netTotal + $itemTax;
@@ -813,27 +860,9 @@ class InventoryService
             }
 
             if ($discountMode === 'order') {
-                $subtotalCents = (int) round($subtotal * 100);
-                $orderDiscountCents = $orderDiscountType === 'percentage'
-                    ? (int) round($subtotalCents * $orderDiscountValue / 100)
-                    : (int) round($orderDiscountValue * 100);
-                if ($orderDiscountCents > $subtotalCents) {
-                    throw ValidationException::withMessages(['order_discount_value' => __('application.the_order_discount_cannot_exceed_the_sale_subtotal_fecde303')]);
-                }
-
-                $remainingCents = $orderDiscountCents;
-                $eligibleIndexes = collect($preparedItems)
-                    ->filter(fn (array $item): bool => (float) $item['gross_total'] > 0)
-                    ->keys();
-                $lastIndex = $eligibleIndexes->last();
+                [$discount, $allocations] = PosDiscount::allocate($subtotal, $orderDiscountType, $orderDiscountValue, array_column($preparedItems, 'gross_total'));
                 foreach ($preparedItems as $index => &$preparedItem) {
-                    $allocationCents = ! $eligibleIndexes->contains($index)
-                        ? 0
-                        : ($index === $lastIndex
-                        ? $remainingCents
-                        : (int) floor($orderDiscountCents * ((int) round($preparedItem['gross_total'] * 100)) / max(1, $subtotalCents)));
-                    $remainingCents -= $allocationCents;
-                    $allocation = $allocationCents / 100;
+                    $allocation = $allocations[$index];
                     $preparedItem['allocated_order_discount'] = $allocation;
                     $preparedItem['discount_amount'] = $allocation;
                     $preparedItem['discount_total'] = $allocation;
@@ -843,7 +872,17 @@ class InventoryService
                     $preparedItem['line_total'] = $preparedItem['net_total'] + $preparedItem['tax_amount'];
                 }
                 unset($preparedItem);
-                $discount = $orderDiscountCents / 100;
+            }
+
+            if ($quotation) {
+                $lines = array_map(fn ($item) => PosQuotationService::reviewLine(
+                    $item['product']->id, $item['location']->id, $item['selling_unit_id'], $item['product_unit_conversion_id'],
+                    $item['sale_type'], $item['quantity'], $item['conversion_factor'], $item['base_quantity'], $item['unit_price'],
+                ), array_values($preparedItems));
+                $current = PosQuotationService::reviewToken($lines, $subtotal, $discount, $tax, $vatEnabled);
+                if (! hash_equals($current, $quotationReview ?? '')) {
+                    throw ValidationException::withMessages(['quotation' => __('pos_quotations.review_required')]);
+                }
             }
 
             $preparedCharges = collect($additionalCharges)->values()->map(function (array $charge, int $index) use ($companyId): array {
@@ -952,6 +991,7 @@ class InventoryService
                 'credit_notes' => $creditCustomerUnassigned ? ($creditDetails['credit_notes'] ?? null) : null,
                 'sale_number' => $this->generateSaleNumber(),
                 'idempotency_key' => $idempotencyKey,
+                'source_quotation_id' => $sourceQuotationId,
                 'sale_date' => $saleDate,
                 'sale_type' => $saleType,
                 'discount_mode' => $discountMode === 'legacy' ? null : $discountMode,
@@ -1071,6 +1111,11 @@ class InventoryService
 
             if ($containsCredit && $customerId && $balance > 0) {
                 Customer::whereKey($customerId)->increment('balance_amount', $balance);
+            }
+
+            if ($quotation) {
+                $quotation->update(['status' => 'converted', 'converted_sale_id' => $sale->id]);
+                app(B2bAuditService::class)->record($quotation, 'quotation', 'converted_in_pos', $cashier, metadata: ['sale_id' => $sale->id]);
             }
 
             return $sale->refresh();

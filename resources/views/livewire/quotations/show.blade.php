@@ -1,8 +1,22 @@
 <?php
-use App\Models\{Quotation,StockLocation}; use App\Services\B2bQuotationService; use App\Support\AuthorizationScope; use Illuminate\Auth\Access\AuthorizationException;
+use App\Models\{Quotation,StockLocation}; use App\Services\B2bQuotationService; use App\Support\AuthorizationScope; use App\Services\PosQuotationService; use App\Services\PosQuotationDelivery; use Illuminate\Validation\ValidationException; use Illuminate\Auth\Access\AuthorizationException;
+use App\Services\Sms\QuotationSmsDelivery;
+use App\Services\Sms\SmsGatewayService;
+use App\Services\Sms\SmsMessageFormatter;
 use function Livewire\Volt\{computed,layout,mount,state};
 layout('layouts.app'); state(['quotation'=>null,'stock_location_id'=>'','on_credit'=>true,'payment_method'=>\App\Services\PaymentMethodService::defaultValue(),'acceptance_reason'=>'']);
-mount(function(Quotation $quotation){ $u=auth()->user(); if((int)$quotation->company_id!==(int)$u->company_id||(AuthorizationScope::scopeFor($u,'report_scope',AuthorizationScope::BRANCH)!==AuthorizationScope::COMPANY&&(int)$quotation->branch_id!==(int)$u->branch_id))throw new AuthorizationException; $this->quotation=$quotation->load(['items','additionalCharges','customer','branch','purchaseRequest','convertedSale']); $this->stock_location_id=(string)StockLocation::withoutGlobalScope(\App\Models\Scopes\CompanyScope::class)->where('company_id',$u->company_id)->where('branch_id',$quotation->branch_id)->where('status','active')->where('is_active',true)->where('can_sell',true)->value('id'); });
+state(['quote_format' => 'text']);
+state(['pos_delivery_key' => '', 'duplicate_key' => ''])->locked();
+state(['sms_phone' => '', 'sms_mode' => 'detailed']);
+state(['sms_key' => '', 'sms_previews' => []])->locked();
+mount(function(Quotation $quotation){ $u=auth()->user();
+    if ($quotation->isPos()) {
+        $this->quotation = app(PosQuotationService::class)->find($u, $quotation->id, 'quotations.view');
+        $this->duplicate_key = (string) str()->uuid();
+
+        return;
+    }
+ if((int)$quotation->company_id!==(int)$u->company_id||(AuthorizationScope::scopeFor($u,'report_scope',AuthorizationScope::BRANCH)!==AuthorizationScope::COMPANY&&(int)$quotation->branch_id!==(int)$u->branch_id))throw new AuthorizationException; $this->quotation=$quotation->load(['items','additionalCharges','customer','branch','purchaseRequest','convertedSale']); $this->stock_location_id=(string)StockLocation::withoutGlobalScope(\App\Models\Scopes\CompanyScope::class)->where('company_id',$u->company_id)->where('branch_id',$quotation->branch_id)->where('status','active')->where('is_active',true)->where('can_sell',true)->value('id'); });
 $locations=computed(fn()=>StockLocation::withoutGlobalScope(\App\Models\Scopes\CompanyScope::class)->where('company_id',auth()->user()->company_id)->where('branch_id',$this->quotation->branch_id)->where('status','active')->where('is_active',true)->where('can_sell',true)->get());
 $availability=computed(fn()=>!$this->stock_location_id?[]:app(B2bQuotationService::class)->availability($this->quotation,(int)$this->stock_location_id));
 $canConvert=computed(function(){ $availability=collect($this->availability); return $availability->count()===$this->quotation->items->count()&&$availability->isNotEmpty()&&$availability->every(fn(array $row)=>(float)$row['shortage']<=0); });
@@ -11,8 +25,125 @@ $acceptOffline=function(B2bQuotationService $s){$this->validate(['acceptance_rea
 $convert=function(B2bQuotationService $s){$this->validate(['on_credit'=>['required','boolean']]);if($this->on_credit){$this->payment_method='credit';}$this->validate(['stock_location_id'=>'required|integer','payment_method'=>['required', new \App\Rules\AvailablePaymentMethod(true)]]);$amount=(float)$this->quotation->total_amount;$sale=$s->convertToSale($this->quotation,auth()->user(),(int)$this->stock_location_id,[['payment_method'=>($this->on_credit?'credit':$this->payment_method),'amount'=>$amount]]);session()->flash('success',__('feedback.sale_final_invoice_queued', ['number' => $sale->sale_number]));$this->redirectRoute('sales.show',$sale,navigate:true);};
 $updatedPaymentMethod = function () { $this->on_credit = $this->payment_method === 'credit'; };
 $updatedOnCredit = function () { if (! $this->on_credit) { $this->payment_method = \App\Services\PaymentMethodService::defaultValue(); } };
+$posQuotation = computed(function () {
+    abort_unless($this->quotation->isPos(), 404);
+
+    return app(PosQuotationService::class)->find(auth()->user(), $this->quotation->id, 'quotations.view')
+        ->load(['items', 'branch', 'creator', 'convertedSale', 'whatsappText', 'whatsappPdf']);
+});
+
+$openPosDelivery = function () {
+    $quote = app(PosQuotationService::class)->find(auth()->user(), $this->quotation->id, 'quotations.send');
+    app(PosQuotationService::class)->ensureOpen($quote);
+    $this->resetErrorBag(['quote_format', 'quotation']);
+    $this->pos_delivery_key = (string) str()->uuid();
+    $this->quote_format = config('gowa.quotation_documents') ? 'both' : 'text';
+    $this->dispatch('open-modal', 'quotation-delivery');
+};
+
+$sendPos = function (bool $retry = false) {
+    try {
+        $status = app(PosQuotationDelivery::class)->send(auth()->user(), $this->quotation->id, $retry ? 'retry' : $this->quote_format, $this->pos_delivery_key);
+        unset($this->posQuotation);
+        if ($status === 'failed') {
+            $this->addError('quote_format', __('pos_quotations.delivery_failed'));
+
+            return;
+        }
+    } catch (ValidationException $exception) {
+        foreach ($exception->errors() as $field => $messages) {
+            $this->addError($field, $messages[0]);
+        }
+
+        return;
+    } catch (RuntimeException $exception) {
+        report($exception);
+        $this->addError('quote_format', __('pos_quotations.delivery_error'));
+
+        return;
+    }
+    $this->dispatch('close-modal', 'quotation-delivery');
+};
+
+$refreshPosDelivery = function () {
+    app(PosQuotationService::class)->find(auth()->user(), $this->quotation->id, 'quotations.view');
+    unset($this->posQuotation);
+};
+
+$quotationSms = computed(function () {
+    $user = auth()->user();
+    if (! $user->canAny(['sms.send', 'sms.logs.view', 'sms.logs.retry'])) {
+        return null;
+    }
+    $quote = app(PosQuotationService::class)->find($user, $this->quotation->id, 'quotations.view');
+
+    return app(QuotationSmsDelivery::class)->latest($user, $quote);
+});
+
+$openQuotationSms = function (PosQuotationService $quotations, SmsGatewayService $gateway, SmsMessageFormatter $formatter) {
+    $user = auth()->user();
+    abort_unless($user->can('sms.send'), 403);
+    $quote = $quotations->find($user, $this->quotation->id, 'quotations.send');
+    $quotations->ensureOpen($quote);
+    $this->resetErrorBag(['sms_phone', 'sms_message', 'quotation']);
+    $this->sms_previews = [];
+    $this->sms_key = (string) str()->uuid();
+    $this->dispatch('open-modal', 'quotation-sms');
+    $setting = $gateway->setting($quote->company_id);
+    if (! $setting?->ready()) {
+        $this->addError('sms_phone', __('sms.unavailable'));
+
+        return;
+    }
+    $this->sms_phone = str_starts_with($quote->recipient_phone ?? '', '+') ? $quote->recipient_phone : '+'.$quote->recipient_phone;
+    foreach (['detailed', 'summary'] as $mode) {
+        $this->sms_previews[$mode] = $formatter->saved($quote, $setting, $mode);
+    }
+    $this->sms_mode = $this->sms_previews['detailed']['segments'] > config('sms.max_segments') ? 'summary' : 'detailed';
+};
+
+$sendQuotationSms = function (QuotationSmsDelivery $delivery, PosQuotationService $quotations, SmsGatewayService $gateway, SmsMessageFormatter $formatter) {
+    $user = auth()->user();
+    abort_unless($user->can('sms.send'), 403);
+    $this->validate(['sms_phone' => 'required|string|max:40', 'sms_mode' => 'required|in:detailed,summary']);
+    $preview = $this->sms_previews[$this->sms_mode] ?? null;
+    abort_unless($preview, 403);
+    $quote = $quotations->find($user, $this->quotation->id, 'quotations.send');
+    $setting = $gateway->requireSettings($quote->company_id);
+    foreach (['detailed', 'summary'] as $mode) {
+        $this->sms_previews[$mode] = $formatter->saved($quote, $setting, $mode);
+    }
+    $delivery->send($user, $quote->id, $this->sms_phone, $this->sms_mode, $this->sms_key, hash('sha256', $preview['message']));
+    unset($this->quotationSms);
+    $this->dispatch('close-modal', 'quotation-sms');
+};
+
+$retryQuotationSms = function (SmsGatewayService $gateway) {
+    abort_unless(auth()->user()->can('sms.logs.retry'), 403);
+    $quote = app(PosQuotationService::class)->find(auth()->user(), $this->quotation->id, 'quotations.view');
+    app(PosQuotationService::class)->ensureOpen($quote);
+    if ($this->quotationSms) {
+        $gateway->retry(auth()->user(), $this->quotationSms->id);
+        unset($this->quotationSms);
+    }
+};
+
+$duplicatePos = function (PosQuotationService $service) {
+    $copy = $service->duplicate(auth()->user(), $this->quotation->id, $this->duplicate_key);
+    $this->redirectRoute('quotations.show', $copy, navigate: true);
+};
+
+$cancelPos = function (PosQuotationService $service) {
+    $service->cancel(auth()->user(), $this->quotation->id);
+    unset($this->posQuotation);
+    $this->dispatch('close-modal', 'cancel-pos-quotation');
+};
+
 ?>
 <div>
+@if($quotation->isPos())
+    @include('livewire.quotations.pos-show', ['quote' => $this->posQuotation])
+@else
 @if($quotation->additionalCharges->isNotEmpty())<div class="mb-6">
 <x-card title="{{ __('application.additional_charges_c6c37e3f') }}">@foreach($quotation->additionalCharges as $charge)<div class="flex justify-between border-b py-2 last:border-0">
 <span>
@@ -82,4 +213,5 @@ $updatedOnCredit = function () { if (! $this->on_credit) { $this->payment_method
 </div>
 </div>
 </div>
+@endif
 </div>

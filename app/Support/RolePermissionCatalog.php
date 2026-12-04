@@ -21,6 +21,7 @@ class RolePermissionCatalog
     {
         return match (true) {
             str_starts_with($name, 'production.') => 'Production',
+            str_starts_with($name, 'quotations.') => 'Sales / POS',
             str_ends_with($name, ' expenses') => 'Expenses',
             str_contains($name, 'report'), str_contains($name, 'export'), str_contains($name, 'print') => 'Reports',
             str_contains($name, 'dashboard') => 'Dashboard',
@@ -37,6 +38,9 @@ class RolePermissionCatalog
 
     public static function label(string $name): string
     {
+        if (str_starts_with($name, 'sms.')) {
+            return __('sms.permissions.'.str_replace('.', '_', substr($name, 4)));
+        }
         if ($name === 'sales.discount') {
             return __('permissions.apply_discount');
         }

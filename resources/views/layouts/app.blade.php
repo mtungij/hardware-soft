@@ -127,7 +127,7 @@
                     ['label' => __('messages.staff.nav.pos'), 'route' => 'pos.index', 'icon' => 'pos', 'roles' => ['Super Admin', 'Admin', 'Manager', 'Cashier']],
                     ['label' => __('messages.staff.nav.sales'), 'route' => 'sales.index', 'icon' => 'sales', 'roles' => ['Super Admin', 'Admin', 'Manager', 'Cashier', 'Store Keeper', 'Accountant']],
                     ['label' => __('messages.staff.nav.customer_requests'), 'route' => 'customer-requests.index', 'icon' => 'receipt', 'permission' => 'customer_requests.view'],
-                    ['label' => __('messages.staff.nav.quotations_and_proformas'), 'route' => 'quotations.index', 'icon' => 'receipt', 'permission' => 'quotations.view'],
+                    ['label' => __('pos_quotations.title'), 'route' => 'quotations.index', 'icon' => 'receipt', 'permission' => 'quotations.view'],
                     ['label' => __('messages.staff.nav.new_customer_sale'), 'route' => 'direct-sales.create', 'icon' => 'sales', 'permissions' => ['sales.create', 'invoices.send']],
                     ['label' => __('messages.staff.nav.customer_invoices'), 'route' => 'invoices.index', 'icon' => 'receipt', 'permission' => 'invoices.view'],
                     ['label' => __('messages.staff.nav.customers'), 'route' => 'customers.index', 'icon' => 'customer', 'roles' => ['Super Admin', 'Admin', 'Manager', 'Store Keeper', 'Cashier', 'Accountant']],
@@ -145,6 +145,8 @@
                     ['label' => __('messages.staff.nav.cashbook'), 'route' => 'cashbook.index', 'icon' => 'accounting', 'roles' => ['Super Admin', 'Admin', 'Manager', 'Accountant', 'Cashier']],
                 ]],
                 ['label' => __('messages.staff.nav.communications'), 'icon' => 'mail', 'items' => [
+                    ['label' => __('sms.settings'), 'route' => 'settings.sms', 'icon' => 'message', 'permission' => 'sms.settings.view'],
+                    ['label' => __('sms.logs'), 'route' => 'settings.sms.logs', 'icon' => 'receipt', 'permission' => 'sms.logs.view'],
                     ['label' => __('messages.staff.nav.announcements'), 'route' => 'admin.announcements.index', 'icon' => 'mail', 'roles' => ['Super Admin', 'Admin', 'Manager', 'Accountant']],
                     ['label' => __('messages.staff.nav.customer_messages'), 'route' => 'admin.customer-messages.index', 'icon' => 'mail', 'roles' => ['Super Admin', 'Admin', 'Manager', 'Accountant']],
                     ['label' => __('messages.staff.nav.message_templates'), 'route' => 'admin.message-templates.index', 'icon' => 'receipt', 'roles' => ['Super Admin', 'Admin', 'Manager', 'Accountant']],

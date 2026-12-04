@@ -625,7 +625,29 @@ test('production operator receives locked defaults and manipulated locations are
         'company_id' => $this->company->id, 'branch_id' => $this->branch->id,
         'status' => 'active', 'is_system_owner' => false,
     ]);
-    $operator->assignRole('Production Operator');
+    $operatorRole = App\Models\Role::namedForCompany(
+        'Production Operator',
+        (int) $operator->company_id
+    );
+
+    expect($operatorRole)->not->toBeNull();
+
+    $operatorRole->givePermissionTo([
+        'view dashboard',
+        'dashboard.view',
+        'production.view',
+        'production.view_orders',
+        'production.create_orders',
+        'production.execute_orders',
+    ]);
+
+    $operator->assignRole($operatorRole);
+    $operator->unsetRelation('roles')->unsetRelation('permissions');
+
+    expect($operator->can('production.create_orders'))->toBeTrue()
+        ->and($operator->can('production.override_default_locations'))->toBeFalse()
+        ->and($operator->can('production.override_order_locations'))->toBeFalse();
+
     $settingsBefore = Setting::query()->firstOrFail()->only([
         'default_raw_material_location_id', 'default_curing_location_id', 'default_finished_goods_location_id',
     ]);
@@ -725,7 +747,29 @@ test('company-wide defaults work and existing orders retain their selected locat
     $operator = User::factory()->create([
         'company_id' => $this->company->id, 'branch_id' => $this->branch->id, 'status' => 'active',
     ]);
-    $operator->assignRole('Production Operator');
+    $operatorRole = App\Models\Role::namedForCompany(
+        'Production Operator',
+        (int) $operator->company_id
+    );
+
+    expect($operatorRole)->not->toBeNull();
+
+    $operatorRole->givePermissionTo([
+        'view dashboard',
+        'dashboard.view',
+        'production.view',
+        'production.view_orders',
+        'production.create_orders',
+        'production.execute_orders',
+    ]);
+
+    $operator->assignRole($operatorRole);
+    $operator->unsetRelation('roles')->unsetRelation('permissions');
+
+    expect($operator->can('production.create_orders'))->toBeTrue()
+        ->and($operator->can('production.override_default_locations'))->toBeFalse()
+        ->and($operator->can('production.override_order_locations'))->toBeFalse();
+
     $order = app(ProductionOrderService::class)->createFromAssignment($this->assignment, [
         'planned_quantity' => 1440,
         'raw_material_stock_location_id' => $this->location->id,
@@ -914,6 +958,8 @@ test('execution rejects impractical output and inventory usage above available s
 });
 
 test('production order UI exposes lifecycle actions only in their valid states', function () {
+    app()->setLocale('en');
+    $this->withSession(['staff_locale' => 'en']);
     stockProductionMaterialForTest($this);
     $order = createProductionOrderForTest($this);
 

@@ -28,7 +28,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
     'credit_assigned_at',
     'credit_assignment_notes',
     'sale_number',
-    'idempotency_key',
+    'idempotency_key', 'source_quotation_id',
     'sale_date',
     'sale_type',
     'discount_mode',

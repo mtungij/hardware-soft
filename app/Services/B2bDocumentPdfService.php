@@ -6,7 +6,9 @@ use App\Models\CompanyPaymentMethod;
 use App\Models\Quotation;
 use App\Models\SalesInvoice;
 use App\Models\Scopes\CompanyScope;
+use App\Support\QuotationPresentation;
 use App\Support\QuotationTemplateRegistry;
+use App\Support\UiText;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Mpdf\Mpdf;
@@ -14,15 +16,34 @@ use Mpdf\Output\Destination;
 
 class B2bDocumentPdfService
 {
-    public function quotation(Quotation $quotation): string
+    public function quotation(Quotation $quotation, ?string $locale = null): string
     {
         if ($quotation->document_type === 'quotation') {
             $documents = app(QuotationDocumentService::class);
-            $key = QuotationTemplateRegistry::saved($quotation->quotation_template_key)['key'];
-            $path = 'documents/'.$quotation->company_id.'/quotations/'.Str::slug($quotation->quotation_number).'-'.$key.'-'.app()->getLocale().'.pdf';
-            Storage::disk('local')->put($path, $documents->pdf($documents->buildDocumentData($quotation), $key));
+            $locale ??= $documents->locale($quotation);
 
-            return $path;
+            return UiText::withLocale($locale, function () use ($quotation, $documents, $locale): string {
+                $key = QuotationTemplateRegistry::saved($quotation->quotation_template_key)['key'];
+                $document = $documents->buildDocumentData($quotation);
+                $html = $documents->html($document, $key);
+                $fingerprint = substr(hash('sha256', $html), 0, 32);
+                $path = "documents/{$quotation->company_id}/quotations/{$locale}/{$fingerprint}/".QuotationPresentation::filename($quotation);
+                $disk = Storage::disk('local');
+                if ($disk->exists($path)) {
+                    return $path;
+                }
+
+                $temporary = $path.'.'.Str::uuid().'.tmp';
+                try {
+                    if (! $disk->put($temporary, $documents->renderPdf($document, $html)) || ! $disk->move($temporary, $path)) {
+                        throw new \RuntimeException('Could not store the quotation PDF.');
+                    }
+                } finally {
+                    $disk->delete($temporary);
+                }
+
+                return $path;
+            });
         }
 
         $quotation->loadMissing(['company', 'branch', 'customer', 'creator', 'items', 'additionalCharges']);

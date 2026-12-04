@@ -142,6 +142,8 @@ test('costing details enforce tenant and branch isolation', function () {
     $this->actingAs($branchUser);
     $this->get(route('production.costing.show', $costing))->assertNotFound();
 
+    $this->actingAs($this->admin);
+
     $otherCompany = Company::query()->create([
         'company_name' => 'Other Cost Company', 'business_type' => 'Factory',
         'phone' => '+255700833333', 'whatsapp_number' => '+255700833333', 'manufacturing_enabled' => true,

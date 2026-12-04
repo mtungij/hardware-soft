@@ -1,6 +1,7 @@
 <?php
 
 // This fixture is only used by the isolated Chrome regression test.
+use App\Models\Company;
 use App\Models\Product;
 use App\Models\StockLocation;
 use App\Models\StockMovement;
@@ -18,6 +19,7 @@ if (! app()->environment('testing') || config('database.default') !== 'sqlite'
 }
 
 $admin = User::where('email', 'admin@buildmart.test')->firstOrFail();
+Company::query()->update(['language' => 'en']);
 $admin->update(['is_system_owner' => false]);
 auth()->login($admin);
 $app->setLocale('en');

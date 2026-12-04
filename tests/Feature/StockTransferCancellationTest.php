@@ -94,7 +94,7 @@ test('admin cancellation restores fractional stock and preserves the original au
         ->and($reversals->map->signedQuantity()->all())->toBe([-2.5, 2.5]);
     $this->withSession(['staff_locale' => 'en'])->get(route('stock-transfers.show', $this->transfer))
         ->assertOk()->assertSee('Cancelled By')->assertSee('Cancelled Date')->assertSee('Wrong destination')
-        ->assertSee('transfer_cancel_out')->assertSee('transfer_cancel_in')->assertDontSee('wire:click="openCancellation"', false);
+        ->assertSee('Cancellation Out')->assertSee('Cancellation In')->assertDontSee('wire:click="openCancellation"', false);
 });
 
 test('unauthorized manager cannot invoke cancellation through service or livewire', function () {

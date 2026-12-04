@@ -10,6 +10,7 @@ use App\Models\Unit;
 use App\Models\User;
 use App\Services\FinancialReportService;
 use App\Services\InternalSaleService;
+use App\Services\InventoryService;
 use App\Services\LocationPriceService;
 use Database\Seeders\DatabaseSeeder;
 use Illuminate\Validation\ValidationException;
@@ -150,6 +151,8 @@ test('completed fallback price and separate company cost stay fixed after defaul
 });
 
 test('create and edit forms resolve defaults reactively and preserve manual entries on reload', function () {
+    app()->setLocale('en');
+    $this->withSession(['staff_locale' => 'en']);
     $form = Volt::test('internal-sales.create')
         ->set('items.0.selection', $this->product->id.':')
         ->assertSet('items.0.internal_unit_price', '29500.00')
@@ -171,4 +174,52 @@ test('create and edit forms resolve defaults reactively and preserve manual entr
         ->assertSet('editingSaleId', $sale->id)
         ->assertSet('items.0.internal_unit_price', '27000.00')
         ->assertSet('items.0.price_source', $this->source->name.' Internal Price');
+});
+
+test('location acquisition cost preserves weighted costs and null fallbacks', function () {
+    $inventory = app(InventoryService::class);
+
+    $movement = [
+        'company_id' => $this->admin->company_id,
+        'branch_id' => $this->branch->id,
+        'product_id' => $this->product->id,
+        'stock_location_id' => $this->destination->id,
+        'created_by' => $this->admin->id,
+        'movement_date' => today()->toDateString(),
+        'movement_type' => 'adjustment_in',
+    ];
+
+    expect($inventory->getLocationAcquisitionCost(
+        $this->product->id,
+        $this->destination->id,
+        $this->branch->id,
+    ))->toBe(0.0);
+
+    foreach ([
+        ['quantity' => 10, 'unit_cost' => 100, 'location_acquisition_unit_cost' => 150],
+        ['quantity' => 20, 'unit_cost' => 200, 'location_acquisition_unit_cost' => null],
+        ['quantity' => 5, 'unit_cost' => null, 'location_acquisition_unit_cost' => null],
+        ['quantity' => 2.5, 'unit_cost' => 100, 'location_acquisition_unit_cost' => 0],
+    ] as $values) {
+        StockMovement::create(array_merge($movement, $values));
+    }
+
+    StockMovement::create(array_merge($movement, [
+        'movement_type' => 'sale_out',
+        'quantity' => 2,
+        'unit_cost' => 999,
+        'location_acquisition_unit_cost' => 999,
+    ]));
+
+    expect($inventory->getLocationAcquisitionCost(
+        $this->product->id,
+        $this->destination->id,
+        $this->branch->id,
+    ))->toBe(146.666667);
+
+    expect($inventory->getAverageCost(
+        $this->product->id,
+        $this->destination->id,
+        $this->branch->id,
+    ))->toBe(161.538462);
 });

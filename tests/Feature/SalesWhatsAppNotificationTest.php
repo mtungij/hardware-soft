@@ -29,9 +29,9 @@ use Illuminate\Support\Facades\Queue;
 beforeEach(function () {
     $this->seed(DatabaseSeeder::class);
     $this->withSession(['staff_locale' => 'en']);
-    $this->company = Company::query()->firstOrFail();
-    $this->branch = Branch::withoutGlobalScopes()->where('company_id', $this->company->id)->firstOrFail();
-    $this->admin = User::withoutGlobalScopes()->where('company_id', $this->company->id)->whereHas('roles')->firstOrFail();
+    $this->admin = User::withoutGlobalScopes()->where('email', 'admin@buildmart.test')->firstOrFail();
+    $this->company = Company::query()->findOrFail($this->admin->company_id);
+    $this->branch = Branch::withoutGlobalScopes()->findOrFail($this->admin->branch_id);
     Cache::flush();
     config()->set('gowa.url', 'https://notify.buildcore.site');
     config()->set('gowa.username', 'gowa-user');
@@ -363,7 +363,12 @@ test('branch scoped recipient cannot receive another branch completed sale', fun
 
 test('sales message contains invoice customer and actual amounts', function () {
     Queue::fake();
-    $customer = Customer::withoutGlobalScopes()->where('company_id', $this->company->id)->firstOrFail();
+    $customer = Customer::create([
+        'company_id' => $this->company->id,
+        'branch_id' => $this->branch->id,
+        'name' => 'Sales notification customer',
+        'phone' => '255764555002',
+    ]);
     $sale = salesWaSale($this->company, $this->branch, $this->admin, ['customer_id' => $customer->id]);
     $sale->payments()->create(['payment_method' => 'cash', 'amount' => 125000, 'received_by' => $this->admin->id, 'payment_date' => today()]);
     salesWaSetting($this->company);
@@ -497,7 +502,12 @@ test('real pos completion flows through outbox job and gowa request to sent log 
     Queue::fake();
     salesWaSetting($this->company);
     salesWaRecipient($this->company);
-    $customer = Customer::withoutGlobalScopes()->where('company_id', $this->company->id)->firstOrFail();
+    $customer = Customer::create([
+        'company_id' => $this->company->id,
+        'branch_id' => $this->branch->id,
+        'name' => 'Sales notification customer',
+        'phone' => '255764555002',
+    ]);
     $sale = salesWaPosSale($this->company, $this->branch, $this->admin, $customer);
     app('db.transactions')->getCommittedTransactions()->each->executeCallbacks();
     $notification = WhatsAppNotification::withoutGlobalScopes()->where('notification_type', 'sale_completed')->firstOrFail();

@@ -123,6 +123,8 @@ test('invalid second line rolls back the entire document and unauthorized locati
 });
 
 test('opening stock is read only and warehouse permission gates the pages', function () {
+    app()->setLocale('en');
+    $this->withSession(['staff_locale' => 'en']);
     $opening = app(OpeningStockService::class)->create(openingPayload($this), $this->admin);
     $this->get(route('opening-stock.index'))->assertOk()->assertSee($opening->reference_number);
     $this->get(route('opening-stock.show', $opening))->assertOk()->assertSee('Posted document');
@@ -178,13 +180,15 @@ test('assigned-location users cannot post into an unassigned receiving location'
 });
 
 test('create page shows Kiswahili guidance and preserves a manually edited opening cost', function () {
+    app()->setLocale('sw');
+    $this->withSession(['staff_locale' => 'sw']);
     $other = $this->product->replicate();
     $other->fill(['name' => 'Opening Nondo', 'sku' => 'OPEN-UI-NONDO', 'buying_price' => 2000]);
     $other->save();
 
     $component = Volt::test('opening-stock.create')
         ->assertSee('Bidhaa Ulizokuwa Nazo Tayari')
-        ->assertSee('Hii haitengenezi Purchase, GRN wala deni la Supplier.')
+        ->assertSee('Hii haitengenezi ununuzi, hati ya upokeaji wa bidhaa wala deni la msambazaji.')
         ->assertSee('Chagua bidhaa kwanza');
     expect(preg_match('/<select[^>]*wire:model.live="lines\\.0\\.product_unit_conversion_id"[^>]*disabled/', $component->html()))->toBe(1);
 

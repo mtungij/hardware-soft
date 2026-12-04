@@ -8,6 +8,7 @@ use App\Models\StockLocation;
 use App\Models\StockMovement;
 use App\Models\User;
 use App\Services\InventoryService;
+use Illuminate\Support\Collection;
 
 class InventorySettings
 {
@@ -83,7 +84,7 @@ class InventorySettings
     /**
      * @return array<int, StockLocation>
      */
-    public static function allowedSaleLocationsForUser(?User $user, int $branchId): array
+    public static function allowedSaleLocationsForUser(?User $user, int $branchId, bool $provisionDispensing = true): array
     {
         if ($user && ! $user->hasRole('Super Admin', 'web')) {
             $locations = $user->permittedStockLocations('can_sell', $branchId)
@@ -100,7 +101,12 @@ class InventorySettings
         }
 
         if (! self::warehouseEnabled()) {
-            return [app(InventoryService::class)->getDispensingLocation($branchId)];
+            $inventory = app(InventoryService::class);
+            $location = $provisionDispensing
+                ? $inventory->getDispensingLocation($branchId)
+                : ($user ? $inventory->findDispensingLocation((int) $user->company_id, $branchId) : null);
+
+            return $location ? [$location] : [];
         }
 
         $types = $user?->allowedSalesLocationTypes() ?: ['dispensing'];
@@ -117,6 +123,36 @@ class InventorySettings
             ->orderByDesc('is_default')->orderBy('name')->get()->all();
     }
 
+    public static function posSaleLocations(User $user, int $branchId, bool $provisionDispensing = false): Collection
+    {
+        if (! $user->canAccessBranch($branchId)) {
+            return collect();
+        }
+
+        $assignments = self::saleAssignments($user);
+
+        return collect(self::allowedSaleLocationsForUser($user, $branchId, $provisionDispensing))
+            ->filter(fn (StockLocation $location) => (int) $location->branch_id === $branchId
+                && (int) $location->company_id === (int) $user->company_id
+                && self::matchesSaleAccess($user, $location, $assignments))->values();
+    }
+
+    public static function posLocationError(User $user, int $branchId, int $locationId, string $product): string
+    {
+        $location = StockLocation::query()->where('company_id', $user->company_id)
+            ->where('branch_id', $branchId)->find($locationId);
+        $mayNameLocation = $location && $user->permittedStockLocations('can_view', $branchId)->contains('id', $locationId);
+        if ($location?->isActive() && $location->can_sell && $location->is_sellable) {
+            return $mayNameLocation
+                ? __('pos_quotations.location_unauthorized', ['product' => $product, 'location' => self::stockLocationLabel($location)])
+                : __('pos_quotations.unnamed_location_unauthorized', ['product' => $product]);
+        }
+
+        return $mayNameLocation
+            ? __('pos_quotations.named_location_unavailable', ['product' => $product, 'location' => self::stockLocationLabel($location)])
+            : __('pos_quotations.location_unavailable', ['product' => $product]);
+    }
+
     public static function canUserSellFromLocation(?User $user, StockLocation $location): bool
     {
         if (! $location->isActive() || ! $location->can_sell || ! $location->is_sellable) {
@@ -127,20 +163,20 @@ class InventorySettings
             return false;
         }
 
-        if ($user && ! $user->hasRole('Super Admin', 'web')) {
-            $hasPivotAccess = $user->stockLocations()
-                ->where('stock_locations.id', $location->id)
-                ->wherePivot('can_sell', true)
-                ->exists();
+        return self::matchesSaleAccess($user, $location, self::saleAssignments($user));
+    }
 
-            if ($hasPivotAccess) {
-                return true;
-            }
+    private static function saleAssignments(?User $user): array
+    {
+        return $user && ! $user->hasRole('Super Admin', 'web')
+            ? $user->stockLocations()->pluck('user_stock_locations.can_sell', 'stock_locations.id')->all()
+            : [];
+    }
 
-            // Temporary legacy fallback: if explicit assignments exist, they are authoritative.
-            if ($user->stockLocations()->exists()) {
-                return false;
-            }
+    private static function matchesSaleAccess(?User $user, StockLocation $location, array $assignments): bool
+    {
+        if ($assignments !== []) {
+            return (bool) ($assignments[$location->id] ?? false);
         }
 
         return in_array($location->type, $user?->allowedSalesLocationTypes() ?: ['dispensing'], true)

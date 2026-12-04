@@ -1,10 +1,10 @@
 @extends('documents.quotations.layout')
 @section('design')
-.title{margin:4mm 0}.brief{margin:3mm 0}.prepared{margin-top:3mm;padding-top:2mm}
-.banner{border-bottom:3mm solid #bd4c25;padding:3mm 0}.banner h1{font-size:39pt;letter-spacing:2px}.reference-band{background:#f6eee9;padding:3mm;font-size:14pt;font-weight:bold;margin-bottom:3mm}.brief td{padding:3mm 0}.company-name{font-size:16pt}.items th{background:#293444;color:white;padding:3mm 1.5mm}.summary .grand td{font-size:13pt;border-top:3px solid #bd4c25}
+body { font-family: dejavusanscondensed, sans-serif; }
+.banner{background:#a63f20;padding:4mm 5mm;border-bottom:0}.banner h1{font-size:24pt;color:#fff;letter-spacing:0}.reference-band{background:#faeee8;color:#82361d;font-size:11pt;padding:2mm 5mm}.company-name{font-size:19pt}.items th{background:#a63f20;color:#fff}.items .alternate td{background:#fcf5f1}.summary .grand td{background:#a63f20;color:#fff;border:0;padding:3mm;font-size:13pt}
 @endsection
 @section('content')
-<div class="banner"><h1>{{ __('application.quotation_a03402d0') }}</h1></div><div class="reference-band">{{ $document['number'] }}</div><table><tr><td style="width:55%">@include('documents.quotations.partials.company')</td><td>@include('documents.quotations.partials.metadata')</td></tr></table><div class="brief">@include('documents.quotations.partials.customer')</div>@include('documents.quotations.partials.items')
+<div class="banner"><h1>{{ __('quotation_document.pdf_title') }}</h1></div><div class="reference-band">{{ $document['number'] }}</div><table><tr><td style="width:55%">@include('documents.quotations.partials.company')</td><td>@include('documents.quotations.partials.metadata')</td></tr></table><div class="brief">@include('documents.quotations.partials.customer')</div>@include('documents.quotations.partials.items')
 @include('documents.quotations.partials.totals')
 @include('documents.quotations.partials.terms')
 <div class="closing">@include('documents.quotations.partials.payments')

@@ -11,7 +11,7 @@ import { createServer } from 'node:net';
 const root = resolve(import.meta.dirname, '../..');
 const temp = mkdtempSync(`${tmpdir()}/hardex-cancel-`);
 const env = { ...process.env, APP_ENV: 'testing', DB_CONNECTION: 'sqlite', DB_DATABASE: `${temp}/test.sqlite`,
-    DB_URL: '', CACHE_STORE: 'array', SESSION_DRIVER: 'database', SESSION_SECURE_COOKIE: 'false',
+    DB_URL: '', CACHE_STORE: 'array', SESSION_DRIVER: 'database', SESSION_SECURE_COOKIE: 'false', SESSION_DOMAIN: '', SESSION_PATH: '/',
     SYSTEM_OWNER_EMAIL: 'admin@buildmart.test' };
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 let server, chrome, ws;
@@ -75,18 +75,20 @@ try {
         throw new Error(`Browser condition timed out: ${fn}\n${JSON.stringify(page)}`);
     };
     await send('Page.enable');
+    await send('Page.setBypassCSP', { enabled: true });
     await send('Runtime.enable');
     await send('Page.navigate', { url: `${base}/login` });
-    await waitFor(() => !!document.querySelector('#email') && !!window.Livewire);
-    await evaluate(() => {
-        for (const [selector, value] of [['#email', 'admin@buildmart.test'], ['#password', 'password']]) {
-            const field = document.querySelector(selector);
-            field.value = value;
-            field.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-        [...document.forms].find(form => form.getAttribute('wire:submit') === 'login').requestSubmit();
+    await waitFor(() => !!document.querySelector('#email')?.closest('[wire\\:id]')?.__livewire);
+    await evaluate(async () => {
+        const wire = document.querySelector('#email').closest('[wire\\:id]').__livewire.$wire;
+        wire.$set('form.email', 'admin@buildmart.test', false);
+        wire.$set('form.password', 'password', false);
+        await wire.$call('login');
     });
-    await waitFor(() => location.pathname === '/dashboard');
+    await waitFor(() => location.pathname === '/dashboard' && !!document.querySelector('main'));
+
+
+
 
     const open = async id => {
         await send('Page.navigate', { url: `${base}/stock-transfers/${id}` });
@@ -133,8 +135,8 @@ try {
     for (let i = 0; i < 100 && !paused.length; i++) await delay(50);
     assert.equal(paused.length, 1, 'The confirmed form must send a Livewire request');
     await waitFor(() => cancelForm().querySelector('button[type="submit"]').disabled);
-    assert.equal(await evaluate(() => [...cancelForm().querySelectorAll('span')]
-        .some(node => node.textContent.trim() === 'Cancelling...' && getComputedStyle(node).display !== 'none')), true);
+    await waitFor(() => [...cancelForm().querySelectorAll('span')]
+        .some(node => node.textContent.trim() === 'Cancelling...' && getComputedStyle(node).display !== 'none'));
     await submit(); // Disabled buttons must ignore additional clicks.
     await delay(150);
     assert.equal(paused.length, 1);

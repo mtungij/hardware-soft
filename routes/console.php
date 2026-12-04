@@ -58,3 +58,6 @@ Schedule::command('whatsapp:debt-reminders')->everyMinute()->withoutOverlapping(
 Schedule::command('whatsapp:recover-queued --dispatch --company='.(int) config('gowa.recovery_company_id'))
     ->everyFiveMinutes()->withoutOverlapping()
     ->when(fn () => config('gowa.recovery_enabled') && config('gowa.recovery_company_id') > 0);
+
+Schedule::call(fn () => app(\App\Services\Sms\SmsGatewayService::class)->recover())
+    ->name('sms:recover-outbox')->everyFiveMinutes()->withoutOverlapping();

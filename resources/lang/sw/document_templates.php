@@ -3,15 +3,15 @@
 return [
     'classic' => [
         'name' => 'Ya Kawaida',
-        'description' => 'Kichwa cha kampuni cha kawaida na jedwali la bidhaa lenye mipaka.',
+        'description' => 'Muundo mweupe wenye maandishi yanayosomeka na mistari myembamba.',
     ],
     'modern_blue' => [
-        'name' => 'Bluu ya Kisasa',
-        'description' => 'Kichwa cha bluu kilichogawanywa, nafasi pana na sehemu wazi ya jumla.',
+        'name' => 'Samawati ya Kisasa',
+        'description' => 'Kichwa cha samawati kilichogawanywa na jumla inayoonekana vizuri.',
     ],
     'corporate' => [
         'name' => 'Ya Kampuni',
-        'description' => 'Utambulisho wa biashara unaoonekana wazi na muhtasari wenye safu tatu.',
+        'description' => 'Muundo rasmi wenye sehemu zilizo wazi na rangi ya kampuni.',
     ],
     'minimal' => [
         'name' => 'Rahisi',

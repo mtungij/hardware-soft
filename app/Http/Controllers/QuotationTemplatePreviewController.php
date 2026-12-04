@@ -20,6 +20,14 @@ class QuotationTemplatePreviewController extends Controller
                 'Cache-Control' => 'private, no-store',
             ]);
         }
+        if ($request->boolean('card')) {
+            $document['card'] = true;
+
+            return response($documents->html($document, $definition['key']), 200, [
+                'Cache-Control' => 'private, no-store',
+                'X-Frame-Options' => 'SAMEORIGIN',
+            ]);
+        }
         $document['preview'] = [
             'name' => $definition['name'],
             'download' => route('settings.quotation-templates.preview', ['template' => $definition['key'], 'download' => 1]),

@@ -22,7 +22,7 @@ final class BranchAccess
         'CustomerMaterialCashTransaction', 'CustomerMaterialTransaction', 'CustomerMaterialIssue',
         'ProductLocationSetting', 'Machine', 'ProductionOrder', 'ProductionMachineAssignment',
         'ProductionCuringBatch', 'ProductionQualityInspection', 'ProductionQualityHold',
-        'WhatsAppRecipient', 'WhatsAppNotification',
+        'WhatsAppRecipient', 'WhatsAppNotification', 'SmsNotification',
     ];
 
     public const PARENTS = [
