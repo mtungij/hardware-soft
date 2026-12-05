@@ -35,5 +35,8 @@
     "Unauthorized": "Hujaruhusiwa",
     "Go Home": "Rudi Mwanzo",
     "Not Acceptable": "Haikubaliki",
-    "Payment Required": "Malipo Yanahitajika"
+    "Payment Required": "Malipo Yanahitajika",
+    "Description": "Maelezo ya Matumizi",
+    "Optional": "Hiari",
+    "Enter expense description": "Andika maelezo ya matumizi"
 }

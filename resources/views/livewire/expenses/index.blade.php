@@ -119,6 +119,7 @@ $edit = function (int $id) {
 $save = function () {
     ExpenseAccess::authorize(auth()->user(), $this->editingId ? 'edit expenses' : 'create expenses');
     $data = $this->validate();
+    $data['notes'] = filled($data['notes'] ?? null) ? trim($data['notes']) : null;
     DB::transaction(function () use ($data) {
         if ($this->editingId) {
             $expense = ExpenseAccess::query(auth()->user())->lockForUpdate()->findOrFail($this->editingId);
@@ -195,6 +196,20 @@ $updatedBranchId = function () { $this->payment_method = \App\Services\PaymentMe
                         @error('expense_category_id') <span class="text-xs text-red-600">{{ $message }}</span> @enderror
                     </label>
                     <x-money-input label="{{ __('application.amount_43dc8532') }}" name="amount" wire:model="amount" required />
+                    <label class="block text-sm font-bold">
+                        {{ __('Description') }}
+                        <span class="font-normal text-slate-500">({{ __('Optional') }})</span>
+                        <textarea
+                            wire:model="notes"
+                            rows="3"
+                            maxlength="1000"
+                            class="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-normal dark:border-slate-700 dark:bg-navy-950"
+                            placeholder="{{ __('Enter expense description') }}"
+                        ></textarea>
+                        @error('notes')
+                            <span class="text-xs text-red-600">{{ $message }}</span>
+                        @enderror
+                    </label>
                     <label class="block text-sm font-bold">{{ __('application.payment_method_f383f6a2') }}
                         <select wire:model="payment_method" class="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm dark:border-slate-700 dark:bg-navy-950"><x-payment-method-options :branch-id="$branch_id ?? null"   /></select>
                     </label>
@@ -229,7 +244,14 @@ $updatedBranchId = function () { $this->payment_method = \App\Services\PaymentMe
                         @foreach ($expenses as $expense)
                             <tr>
                                 <td class="px-4 py-3">{{ $expense->expense_date?->locale(app()->getLocale())->translatedFormat('M d, Y') }}</td>
-                                <td class="px-4 py-3 font-bold">{{ $expense->category?->name }}</td>
+                                <td class="px-4 py-3">
+                                    <div class="font-bold">{{ $expense->category?->name }}</div>
+                                    @if (filled($expense->notes))
+                                        <div class="mt-1 max-w-xs break-words text-xs font-normal text-slate-500 dark:text-slate-400" title="{{ $expense->notes }}">
+                                            {{ \Illuminate\Support\Str::limit($expense->notes, 120) }}
+                                        </div>
+                                    @endif
+                                </td>
                                 <td class="px-4 py-3">{{ $expense->paymentMethodLabel() }}</td>
                                 <td class="px-4 py-3 text-right font-bold">TZS {{ \App\Support\NumberFormatter::money($expense->amount) }}</td>
                                 <td class="px-4 py-3">{{ $expense->paidBy?->name }}</td>
