@@ -40,6 +40,8 @@ class DocumentSequence extends Model
 
     public const QUOTATION = 'quotation';
 
+    public const SALES_ORDER = 'sales_order';
+
     public const PROFORMA = 'proforma';
 
     public const SALES_INVOICE = 'sales_invoice';

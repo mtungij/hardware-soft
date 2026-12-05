@@ -266,7 +266,7 @@ test('POS credit control works without an active money method and never creates 
     PaymentMethod::where('company_id', $this->company->id)->update(['is_active' => false]);
     $component = Volt::test('pos.index')->set('stock_location_id', (string) $this->location->id)->set('customer_id', (string) $this->customer->id)
         ->set('cart', [['product_id' => $this->product->id, 'stock_location_id' => $this->location->id, 'name' => $this->product->name, 'sku' => $this->product->sku, 'sale_type' => 'retail', 'quantity' => '1', 'unit_price' => '100', 'discount_amount' => '0', 'tax_amount' => '0']])
-        ->call('addCreditBalance')->assertSet('payments.0.payment_method', 'credit')->assertSet('payments.0.amount', '100');
+        ->call('addCreditBalance')->assertSet('credit_enabled', true)->assertSet('payments', []);
     $token = $component->get('submission_token');
     $component->call('completeSale')->assertHasNoErrors();
     $sale = Sale::where('idempotency_key', $token)->firstOrFail();

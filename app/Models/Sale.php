@@ -28,7 +28,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
     'credit_assigned_at',
     'credit_assignment_notes',
     'sale_number',
-    'idempotency_key', 'source_quotation_id',
+    'idempotency_key', 'source_quotation_id', 'source_order_id',
     'sale_date',
     'sale_type',
     'discount_mode',
@@ -118,6 +118,16 @@ class Sale extends Model
     public function items(): HasMany
     {
         return $this->hasMany(SaleItem::class);
+    }
+
+    public function checkoutPayments(): HasMany
+    {
+        return $this->payments()->whereNull('customer_payment_id')->whereNull('payment_submission_key')->where('payment_method', '!=', 'credit');
+    }
+
+    public function sourceOrder(): BelongsTo
+    {
+        return $this->belongsTo(SalesOrder::class, 'source_order_id');
     }
 
     public function payments(): HasMany

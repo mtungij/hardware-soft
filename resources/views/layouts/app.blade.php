@@ -127,6 +127,7 @@
                     ['label' => __('messages.staff.nav.pos'), 'route' => 'pos.index', 'icon' => 'pos', 'roles' => ['Super Admin', 'Admin', 'Manager', 'Cashier']],
                     ['label' => __('messages.staff.nav.sales'), 'route' => 'sales.index', 'icon' => 'sales', 'roles' => ['Super Admin', 'Admin', 'Manager', 'Cashier', 'Store Keeper', 'Accountant']],
                     ['label' => __('messages.staff.nav.customer_requests'), 'route' => 'customer-requests.index', 'icon' => 'receipt', 'permission' => 'customer_requests.view'],
+                    ['label' => __('sales_orders.nav'), 'route' => 'sales-orders.index', 'icon' => 'receipt', 'permission' => 'sales_orders.view'],
                     ['label' => __('pos_quotations.title'), 'route' => 'quotations.index', 'icon' => 'receipt', 'permission' => 'quotations.view'],
                     ['label' => __('messages.staff.nav.new_customer_sale'), 'route' => 'direct-sales.create', 'icon' => 'sales', 'permissions' => ['sales.create', 'invoices.send']],
                     ['label' => __('messages.staff.nav.customer_invoices'), 'route' => 'invoices.index', 'icon' => 'receipt', 'permission' => 'invoices.view'],

@@ -75,6 +75,8 @@ test('customer payment reduces credit balance and prevents overpayment', functio
     $dispensing = $inventory->getDispensingLocation($branch->id);
     $product = Product::query()->get()->first(fn ($product) => $inventory->getProductStock($product->id, $dispensing->id, $branch->id) >= 1);
 
+    $product->update(['selling_price' => 10000, 'buying_price' => 1000]);
+
     $inventory->completeSale(
         [['product_id' => $product->id, 'quantity' => 1, 'unit_price' => 10000, 'discount_amount' => 0, 'tax_amount' => 0]],
         [['payment_method' => 'credit', 'amount' => 10000, 'reference_number' => null]],
@@ -98,15 +100,15 @@ test('customer payment reduces credit balance and prevents overpayment', functio
 
     expect($accounting->customerBalance($customer->fresh()))->toEqual(6000.0);
 
-    $accounting->receiveCustomerPayment($customer->fresh(), [
+    expect(fn () => $accounting->receiveCustomerPayment($customer->fresh(), [
         'branch_id' => $branch->id,
         'amount' => 7000,
         'payment_method' => 'cash',
         'reference_number' => 'TEST-CPAY-OVER',
         'payment_date' => today()->toDateString(),
         'notes' => null,
-    ], $admin->id);
-})->throws(ValidationException::class);
+    ], $admin->id))->toThrow(ValidationException::class);
+});
 
 test('supplier payment reduces supplier balance and prevents overpayment', function () {
     $admin = User::where('email', 'admin@buildmart.test')->firstOrFail();

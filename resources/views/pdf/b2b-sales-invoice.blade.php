@@ -75,7 +75,17 @@ body{font-family:sans-serif;color:#172033;font-size:9pt}.brand{color:#f97316;fon
 </tr>
 </table>
 <div class="section">{{ __('application.payment_method_s_dc381eaa') }}</div>
-<div>{{ $sale->payments->map(fn ($payment) => $payment->paymentMethodLabel())->join(', ') ?: __('application.credit_outstanding_c575826e') }}</div>@if($paymentMethods->isNotEmpty())<div class="section">{{ __('application.payment_instructions_f3fa021f') }}</div>
+@foreach($sale->checkoutPayments as $payment)
+<div>{{ $payment->paymentMethodLabel() }} · TZS {{ \App\Support\NumberFormatter::money($payment->amount) }}</div>
+@endforeach
+<div>{{ __('sales_orders.checkout_paid') }} · TZS {{ \App\Support\NumberFormatter::money($sale->checkoutPayments->sum('amount')) }}</div>
+@if((float) $sale->paid_amount > $sale->checkoutPayments->sum('amount'))
+<div>{{ __('sales_orders.repayments') }} · TZS {{ \App\Support\NumberFormatter::money($sale->paid_amount - $sale->checkoutPayments->sum('amount')) }}</div>
+@endif
+<div>{{ __('sales_orders.payment_status') }} · {{ __('sales_orders.'.$sale->payment_status) }}</div>
+@if($sale->expected_payment_date)<div>{{ __('sales_orders.due') }} · {{ $sale->expected_payment_date->format('d/m/Y') }}</div>@endif
+@if($sale->sourceOrder)<div>{{ __('sales_orders.reference') }} · {{ $sale->sourceOrder->reference }}</div>@endif
+@if($paymentMethods->isNotEmpty())<div class="section">{{ __('application.payment_instructions_f3fa021f') }}</div>
 <div class="muted">{{ __('application.use_payment_reference_e3549df1') }} <b>{{ $invoice->invoice_number }}</b>
 </div>@foreach($paymentMethods as $method)<div style="margin-top:2mm">
 <b>{{ $method->display_name }}</b>@if($method->provider) · {{ $method->provider }}@endif@if($method->bank_name) · {{ $method->bank_name }}@endif<br>@if($method->account_name){{ __('application.account_name_3e29c383') }} {{ $method->account_name }}<br>@endif @if($method->account_number){{ __('application.account_ac06ef9e') }} {{ $method->account_number }}<br>@endif @if($method->phone_or_business_number){{ __('application.number_73089985') }} {{ $method->phone_or_business_number }}<br>@endif @if($method->branch_name){{ __('application.branch_8b31d33d') }} {{ $method->branch_name }}<br>@endif @if($method->instructions){{ $method->instructions }}@endif</div>@endforeach @endif<div class="section">{{ __('application.prepared_by_447abf81') }}</div>

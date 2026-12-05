@@ -17,7 +17,8 @@ const env = { ...process.env, APP_KEY: 'base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
     GOWA_QUOTATION_DOCUMENTS: 'true', GOWA_URL: 'https://gowa.test', GOWA_USERNAME: 'test', GOWA_PASSWORD: 'test',
     LARAVEL_STORAGE_PATH: `${temp}/storage`, STOCK_PROJECTION_DASHBOARD_READS: 'false', APP_ENV: 'testing', DB_CONNECTION: 'sqlite', DB_DATABASE: `${temp}/test.sqlite`,
     DB_URL: '', CACHE_STORE: 'array', SESSION_DRIVER: 'database', SESSION_SECURE_COOKIE: 'false', SESSION_DOMAIN: '', SESSION_PATH: '/',
-    SYSTEM_OWNER_EMAIL: 'admin@buildmart.test' };
+    SYSTEM_OWNER_EMAIL: 'admin@buildmart.test', SESSION_LIFETIME: '120',
+    SESSION_COOKIE: `hardex_test_${temp.split('-').at(-1)}` };
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 let server, chrome, ws;
 let serverLog = '';
@@ -28,7 +29,7 @@ try {
         mkdirSync(resolve(env.LARAVEL_STORAGE_PATH, path), { recursive: true });
     }
     closeSync(openSync(env.DB_DATABASE, 'wx', 0o600));
-    const migrationPaths = process.env.SMS_BROWSER === '1' ? readdirSync(resolve(root, 'database/migrations'))
+    const migrationPaths = (process.env.SMS_BROWSER === '1' || process.env.ORDER_BROWSER === '1') ? readdirSync(resolve(root, 'database/migrations'))
         .filter(file => file.endsWith('.php') && !/^2026_11_25_00000[34]_/.test(file))
         .map(file => `--path=database/migrations/${file}`) : [];
     execFileSync(php, ['-d', 'memory_limit=128M', 'artisan', 'migrate', '--seed', '--force', ...migrationPaths], { cwd: root, env, stdio: 'pipe' });
@@ -48,7 +49,7 @@ try {
     writeFileSync(router, `<?php
         $_ENV['LARAVEL_STORAGE_PATH'] = getenv('LARAVEL_STORAGE_PATH');
         $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
-        if (preg_match('~^/(?:login|dashboard|pos|products|inventory-summary|quotations|livewire|customer|settings/sms)(?:/|$)~', $path)) {
+        if (preg_match('~^/(?:login|dashboard|pos|products|inventory-summary|quotations|sales-orders|sales|customer-payments|reports|livewire|customer|settings/sms)(?:/|$)~', $path)) {
             register_shutdown_function(fn () => file_put_contents(${JSON.stringify(resolve(output, 'request-metrics.jsonl'))},
                 json_encode(['path' => $path, 'status' => http_response_code() ?: 200,
                     'peak_bytes' => memory_get_peak_usage(true), 'memory_limit' => ini_get('memory_limit')]).PHP_EOL, FILE_APPEND));
@@ -107,6 +108,7 @@ try {
     await send('Page.setBypassCSP', { enabled: true });
     await send('Runtime.enable');
     await send('Network.enable');
+    await send('Network.setBypassServiceWorker', { bypass: true });
     await send('Network.setBlockedURLs', { urls: ['https://*', 'http://fonts.*', 'http://*.gstatic.com'] });
     await send('Page.navigate', { url: `${base}/login` });
     await waitFor(() => !!document.querySelector('#email')?.closest('[wire\\:id]')?.__livewire);
@@ -117,9 +119,16 @@ try {
         await wire.$call('login');
     }, fixtures.login);
     await waitFor(() => location.pathname === '/dashboard' && !!document.querySelector('main'));
+    await waitFor(async () => {
+        const response = await fetch('/dashboard', { cache: 'no-store' });
+        return response.status === 200 && !response.redirected;
+    });
     for (const path of ['/products', '/inventory-summary']) {
-        const status = await evaluate(async path => (await fetch(path)).status, path);
-        assert.equal(status, 200, path);
+        const outcome = await evaluate(async path => {
+            const response = await fetch(path, { cache: 'no-store' });
+            return { status: response.status, redirected: response.redirected };
+        }, path);
+        assert.deepEqual(outcome, { status: 200, redirected: false }, path);
     }
 
 
@@ -153,7 +162,108 @@ try {
         const result = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
         writeFileSync(resolve(output, name), Buffer.from(result.data, 'base64'));
     };
-    if (process.env.SMS_BROWSER === '1') {
+    if (process.env.ORDER_BROWSER === '1') {
+        await send('Page.addScriptToEvaluateOnNewDocument', { source: 'window.print = () => { window.orderPrintRequested = true; };' });
+        const open = async (path, selector) => {
+            const previous = await evaluate(() => performance.timeOrigin);
+            await send('Page.navigate', { url: `${base}${path}` });
+            await waitFor((previous, selector) => performance.timeOrigin !== previous && document.readyState === 'complete'
+                && !!document.querySelector(selector), previous, selector);
+        };
+        const sizes = [320, 375, 430, 768, 1024, 1280, 1920];
+        const fits = () => evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1);
+        const pdf = async filename => {
+            const result = await send('Page.printToPDF', { printBackground: true, preferCSSPageSize: true });
+            writeFileSync(resolve(output, filename), Buffer.from(result.data, 'base64'));
+        };
+
+        await viewport(1280);
+        await onPos('/pos');
+        assert.ok(await click(`[wire\\:click="addProduct(${fixtures.product}, ${fixtures.location})"]`));
+        await waitFor(() => !document.querySelector('[data-testid="pos-print-order"]').disabled);
+        await setFields({ customer_id: String(fixtures.customer) });
+        for (const width of sizes) {
+            await viewport(width);
+            await delay(350);
+            assert.ok(await fits(), `POS overflow at ${width}`);
+        }
+        await viewport(1280);
+        await evaluate(() => document.querySelector('[data-testid="pos-print-order"]').scrollIntoView({ block: 'center' }));
+        await screenshot('pos-order-actions.png');
+        assert.ok(await click('[data-testid="pos-print-order"]'));
+        await waitFor(() => /\/sales-orders\/\d+\/print/.test(location.pathname) && window.orderPrintRequested);
+        const printPath = await evaluate(() => location.pathname);
+        const order = printPath.split('/')[2];
+        await waitFor(() => document.querySelector('.barcode')?.getBoundingClientRect().width > 100);
+        await screenshot('printed-order-58.png');
+        for (const paper of ['58', '80', 'a4']) {
+            await open(`${printPath}?paper=${paper}`, `[data-paper="${paper}"]`);
+            assert.ok(await fits(), `printed order overflow on ${paper}`);
+            await pdf(`order-${paper}.pdf`);
+        }
+
+        await open('/sales-orders', 'table');
+        await waitFor(() => document.querySelector('table')?.innerText.includes('ORD-'));
+        for (const width of sizes) {
+            await viewport(width);
+            await delay(350);
+            assert.ok(await fits(), `Sales Orders overflow at ${width}`);
+            console.log(`POS and Orders at ${width}px`);
+        }
+        await viewport(1280);
+        await screenshot('sales-orders.png');
+
+        await onPos(`/pos?order=${order}`);
+        await visible('order-review-title');
+        assert.ok(await click('[wire\\:click="acceptSalesOrderReview"]'));
+        await waitFor(() => document.querySelector('[wire\\:click="addCreditBalance"]')?.getBoundingClientRect().height > 0 && document.querySelector('#order-review-title').getBoundingClientRect().height === 0);
+        await evaluate(async () => {
+            const wire = document.querySelector('[data-testid="pos-print-order"]').closest('[wire\\:id]').__livewire.$wire;
+            await wire.$set('payments.0.amount', '10000');
+            await wire.$call('addCreditBalance');
+        });
+        await waitFor(() => document.body.innerText.includes('15,000'));
+        assert.equal(await evaluate(() => document.querySelector('[wire\\:model\\.live\\.debounce\\.250ms="payments.0.amount"]').value), '10000');
+        assert.ok(await click('[wire\\:click="completeSale"]'));
+        await waitFor(() => document.querySelector('main').innerText.includes('completed successfully. Ready for the next sale.'));
+        await open(`/sales-orders/${order}`, 'main');
+        await waitFor(() => [...document.querySelectorAll('main a')].some(link => /\/sales\/\d+\/receipt$/.test(link.pathname)));
+        const receipt = await evaluate(() => [...document.querySelectorAll('main a')].find(link => /\/sales\/\d+\/receipt$/.test(link.pathname)).pathname);
+        for (const paper of ['58', '80', 'a4']) {
+            await open(`${receipt}?paper=${paper}`, `[data-paper-size="${paper}"]`);
+            assert.ok(await evaluate(() => document.querySelector('#customer-receipt').innerText.includes('Partially Paid')));
+            await pdf(`partial-receipt-${paper}.pdf`);
+            if (paper === '80') await screenshot('partial-payment-receipt.png');
+        }
+
+        await open(receipt.replace('/receipt', '/payments'), 'form[wire\\:submit="receivePayment"]');
+        await waitFor(() => !!document.querySelector('form[wire\\:submit="receivePayment"]')?.closest('[wire\\:id]')?.__livewire);
+        await evaluate(async () => {
+            const form = document.querySelector('form[wire\\:submit="receivePayment"]');
+            const wire = form.closest('[wire\\:id]').__livewire.$wire;
+            wire.$set('amount', '5000', false);
+            await wire.$call('receivePayment');
+        });
+        await waitFor(() => document.querySelector('main').innerText.includes('15,000') && document.querySelector('main').innerText.includes('10,000'));
+        await screenshot('customer-debt-repayment.png');
+        const repaymentReceipt = await evaluate(() => [...document.querySelectorAll('main a')].find(link => /\/customer-payments\/\d+\/receipt$/.test(link.pathname))?.pathname);
+        assert.ok(repaymentReceipt);
+        await open(repaymentReceipt, 'main');
+        assert.ok(await evaluate(() => document.querySelector('main').innerText.includes('5,000')));
+        await pdf('repayment-receipt.pdf');
+        await open(receipt.replace('/receipt', '/payments'), 'main');
+
+        await evaluate(async () => {
+            const token = document.querySelector('meta[name="csrf-token"]').content;
+            await fetch('/staff/language/sw', { method: 'POST', headers: { 'X-CSRF-TOKEN': token } });
+            window.hardexTheme.set('dark');
+        });
+        await viewport(375);
+        await open('/sales-orders', 'table');
+        await waitFor(() => document.documentElement.classList.contains('dark') && document.querySelector('main').innerText.includes('Oda za Mauzo'));
+        await screenshot('sales-orders-sw-dark-375.png');
+        console.log(`Order, receipt, partial payment and repayment browser evidence: ${output}`);
+    } else if (process.env.SMS_BROWSER === '1') {
         const open = async (path, selector) => {
             const previous = await evaluate(() => performance.timeOrigin);
             await send('Page.navigate', { url: `${base}${path}` });

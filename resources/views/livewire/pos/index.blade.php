@@ -3,18 +3,22 @@
 use App\Models\Branch;
 use App\Models\Customer;
 use App\Models\Product;
+use App\Models\SalesOrder;
 use App\Models\StockLocation;
 use App\Services\InventoryService;
 use App\Services\LocationPriceService;
 use App\Services\ProductUnitConversionService;
 use App\Services\PosQuotationService;
 use App\Services\PosQuotationDelivery;
+use App\Services\SalesOrderService;
 use App\Services\Sms\QuotationSmsDelivery;
 use App\Services\Sms\SmsGatewayService;
 use App\Services\Sms\SmsMessageFormatter;
 use App\Services\Sms\SmsPhoneNormalizer;
 use App\Support\InventorySettings;
 use App\Support\UiText;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Support\Arr;
 use Illuminate\Validation\ValidationException;
 
 use function Livewire\Volt\computed;
@@ -51,15 +55,12 @@ state([
     'quick_customer_type' => 'credit',
     'quick_customer_opening_balance' => '0',
     'quick_customer_status' => 'active',
-    'unassigned_credit_confirmed' => false,
     'temporary_customer_name' => '',
     'temporary_customer_phone' => '',
-    'project_name' => '',
-    'vehicle_number' => '',
     'expected_payment_date' => '',
-    'credit_notes' => '',
     'auto_payment_amount' => '0',
     'payment_amount_manually_edited' => false,
+    'credit_enabled' => false,
     'submission_token' => '',
     'processing' => false,
     'sale_success_message' => '',
@@ -75,19 +76,22 @@ state([
 state(['sms_phone' => '', 'sms_mode' => 'detailed']);
 state(['sms_key' => '', 'sms_previews' => [], 'sms_saved_id' => null, 'sms_feedback' => ''])->locked();
 
+state(['order_search' => '', 'order_name' => '', 'order_phone' => '', 'order_notes' => '', 'order_paper' => '']);
+state(['source_order_id' => null, 'order_reference' => '',
+    'order_customer_name' => '', 'order_customer_phone' => '', 'saved_order_notes' => '', 'order_preview' => [], 'order_date' => '', 'order_default_paper' => '',
+    'order_review' => [], 'order_stock_warnings' => [], 'reviewed_order_token' => null])->locked();
+
 $draftFields = protect(fn () => [
     'cart', 'branch_id', 'stock_location_id', 'customer_id', 'sale_type', 'discount_mode', 'order_discount_type', 'order_discount_value',
     'payments', 'notes', 'sale_date', 'backdate_confirmed', 'submission_token', 'source_quote_id', 'quote_reference',
     'reviewed_quote_token', 'quote_warnings', 'auto_payment_amount', 'payment_amount_manually_edited',
-    'temporary_customer_name', 'temporary_customer_phone', 'project_name', 'vehicle_number', 'expected_payment_date', 'credit_notes',
+    'credit_enabled', 'source_order_id', 'order_reference', 'order_customer_name', 'order_customer_phone', 'saved_order_notes', 'reviewed_order_token',
+    'temporary_customer_name', 'temporary_customer_phone', 'expected_payment_date',
 ]);
 
 $draftKey = protect(fn () => 'pos-draft.'.auth()->user()->company_id.'.'.auth()->id());
 
-dehydrate(function () {
-    if (! request()->hasHeader('X-Livewire')) {
-        return;
-    }
+$savePosDraft = protect(function () {
     if ($this->cart === []) {
         session()->forget($this->draftKey());
 
@@ -100,10 +104,17 @@ dehydrate(function () {
     session()->put($this->draftKey(), $draft);
 });
 
+dehydrate(function () {
+    if (request()->hasHeader('X-Livewire')) {
+        $this->savePosDraft();
+    }
+});
+
 mount(function (?int $quotation = null) {
+    $orderId = filter_var(request()->query('order'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
     $this->sale_date = app(\App\Support\PosSaleDate::class)->today(auth()->user()->company_id);
     $this->branch_id = (string) (auth()->user()->branch_id ?: Branch::where('company_id', auth()->user()->company_id)->where('code', 'MAIN')->value('id'));
-    $allowedLocations = InventorySettings::posSaleLocations(auth()->user(), (int) $this->branch_id, provisionDispensing: true);
+    $allowedLocations = InventorySettings::posSaleLocations(auth()->user(), (int) $this->branch_id, provisionDispensing: ! $orderId);
     $setting = InventorySettings::current();
 
     if ($allowedLocations->count() === 1 || ($setting->inventory_mode ?? 'multi_location') === 'single_location') {
@@ -114,6 +125,14 @@ mount(function (?int $quotation = null) {
     $this->submission_token = (string) str()->uuid();
 
     $quotationId = filter_var($quotation ?? request()->query('quotation'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    if ($orderId) {
+        foreach (array_intersect_key(session($this->draftKey(), []), array_flip($this->draftFields())) as $field => $value) {
+            $this->{$field} = $value;
+        }
+        $this->requestOrder($orderId);
+
+        return;
+    }
     if ($quotationId) {
         $service = app(PosQuotationService::class);
         $service->find(auth()->user(), $quotationId, 'quotations.convert');
@@ -130,7 +149,6 @@ mount(function (?int $quotation = null) {
 });
 
 $canCreditSale = fn () => auth()->user()->can('create credit sales');
-$canCreateUnassignedCreditSale = fn () => auth()->user()->can('create unassigned credit sales');
 $canApplyDiscount = fn () => auth()->user()->can('sales.discount');
 
 $updatedDiscountMode = function ($mode) {
@@ -230,6 +248,10 @@ $updatedQuickCustomerRegion = function () {
 
 $openQuickCustomerModal = function () {
     $this->resetQuickCustomerForm();
+    if ($this->source_order_id && ! $this->customer_id) {
+        $this->quick_customer_name = $this->order_customer_name;
+        $this->quick_customer_phone = $this->order_customer_phone;
+    }
     $this->dispatch('open-modal', 'quick-customer');
 };
 
@@ -246,6 +268,11 @@ $saveQuickCustomer = function () {
         'quick_customer_opening_balance' => ['required', 'numeric', 'min:0'],
         'quick_customer_status' => ['required', 'in:active,inactive'],
     ]);
+
+    $customerBranch = filled($data['quick_customer_branch_id']) ? (int) $data['quick_customer_branch_id'] : null;
+    if (! auth()->user()->canAccessBranch($customerBranch) || ($this->source_order_id && $customerBranch !== (int) $this->branch_id)) {
+        throw ValidationException::withMessages(['quick_customer_branch_id' => __('sales_orders.customer_branch')]);
+    }
 
     $fallbackPhone = 'QUICK-'.str($data['quick_customer_name'])->slug('-')->limit(20, '').'-'.now()->format('His');
 
@@ -271,13 +298,13 @@ $saveQuickCustomer = function () {
 };
 
 $syncDefaultPaymentAmount = function () {
-    if (! isset($this->payments[0]) || count($this->payments) !== 1) {
+    if (! isset($this->payments[0]) || count($this->payments) !== 1 || blank($this->payments[0]['payment_method'] ?? null)) {
         return;
     }
 
     $grandTotal = (float) $this->grandTotal();
 
-    if ($this->payment_amount_manually_edited && (float) ($this->payments[0]['amount'] ?? 0) > $grandTotal) {
+    if ($this->payment_amount_manually_edited || $this->credit_enabled || $this->usesCreditPayment()) {
         return;
     }
 
@@ -286,13 +313,14 @@ $syncDefaultPaymentAmount = function () {
     $this->dispatch('money-input-updated', model: 'payments.0.amount', value: $this->payments[0]['amount']);
 };
 
-$updatedPayments = function () {
-    if (! isset($this->payments[0]) || count($this->payments) !== 1) {
-        return;
+$updatedPayments = function ($value = null, $key = null) {
+    if ($key === null || str_ends_with((string) $key, '.amount')) {
+        $this->payment_amount_manually_edited = true;
     }
-
     $this->syncDefaultPaymentAmount();
 };
+
+$updatedCustomerId = fn () => $this->resetErrorBag('customer_id');
 
 $updatedCart = function ($value = null, $key = null) {
     $this->syncDefaultPaymentAmount();
@@ -354,6 +382,11 @@ $stockByLocationForProduct = function (int $productId) {
 
 $changeLineLocation = function (int $index, $locationId): void {
     if (! isset($this->cart[$index])) {
+        return;
+    }
+    if ($this->source_order_id) {
+        $this->addError('order', __('sales_orders.original_locations'));
+
         return;
     }
     $locationId = (int) $locationId;
@@ -553,10 +586,24 @@ $addProduct = function (int $productId, $locationId = null) {
 };
 
 $addBarcode = function () {
+    $scan = strtoupper(trim($this->barcode));
+    $orderFormat = preg_match('/^ORD-[0-9]{4}-[0-9]{6,}$/D', $scan);
+    if ($orderFormat && auth()->user()->can('sales_orders.convert')) {
+        $order = app(SalesOrderService::class)->visible(auth()->user())->where('reference', $scan)->first();
+        if ($order) {
+            $this->barcode = '';
+            $this->order_search = $scan;
+            $this->requestOrder($order->id);
+
+            return;
+        }
+    }
     $product = Product::where('barcode', $this->barcode)->first();
     if ($product) {
         $this->addProduct($product->id);
         $this->barcode = '';
+    } elseif ($orderFormat) {
+        $this->addError('order', __('sales_orders.not_found'));
     }
 };
 
@@ -564,6 +611,14 @@ $removeItem = function (int $index) {
     unset($this->cart[$index]);
     $this->cart = array_values($this->cart);
     if ($this->cart === []) {
+        $this->source_order_id = null;
+        $this->order_reference = '';
+        $this->order_customer_name = '';
+        $this->order_customer_phone = '';
+        $this->saved_order_notes = '';
+        $this->order_review = [];
+        $this->order_stock_warnings = [];
+        $this->reviewed_order_token = null;
         $this->source_quote_id = null;
         $this->quote_reference = '';
         $this->quote_review = [];
@@ -575,18 +630,26 @@ $removeItem = function (int $index) {
 
 $addCreditBalance = function () {
     abort_unless($this->canCreditSale(), 403);
-    if (count($this->payments) === 1 && ! $this->payment_amount_manually_edited) {
-        $this->payments = [['payment_method' => 'credit', 'amount' => (string) $this->grandTotal(), 'reference_number' => '']];
-    } else {
-        $money = collect($this->payments)->reject(fn ($payment) => ($payment['payment_method'] ?? '') === 'credit')->filter(fn ($payment) => (float) ($payment['amount'] ?? 0) > 0);
-        $this->payments = $money->values()->all();
-        $this->payments[] = ['payment_method' => 'credit', 'amount' => (string) max(0, $this->grandTotal() - $money->sum('amount')), 'reference_number' => ''];
+    $enabled = $this->usesCreditPayment();
+    $this->payments = array_values(array_filter($this->payments, fn ($row) => ($row['payment_method'] ?? null) !== 'credit'
+        && (filled($row['payment_method'] ?? null) || (float) ($row['amount'] ?? 0) !== 0.0)));
+    if (! $enabled && count($this->payments) === 1 && ! $this->payment_amount_manually_edited
+        && (float) ($this->payments[0]['amount'] ?? 0) === (float) $this->auto_payment_amount) {
+        if (blank($this->payments[0]['payment_method'] ?? null)) {
+            $this->payments = [];
+        } else {
+            $this->payments[0]['amount'] = '0';
+        }
+    }
+    $this->credit_enabled = ! $enabled;
+    if ($this->credit_enabled && $this->getErrorBag()->first('payments') === __('sales_orders.insufficient_payment')) {
+        $this->resetErrorBag('payments');
     }
     $this->syncDefaultPaymentAmount();
 };
 
 $addPayment = function () {
-    $this->payments[] = ['payment_method' => \App\Services\PaymentMethodService::defaultValue(null, \App\Support\InventorySettings::branchId()), 'amount' => '0', 'reference_number' => ''];
+    $this->payments[] = ['payment_method' => \App\Services\PaymentMethodService::defaultValue(null, (int) $this->branch_id), 'amount' => '0', 'reference_number' => ''];
 };
 
 $removePayment = function (int $index) {
@@ -599,7 +662,7 @@ $subtotal = fn () => collect($this->cart)->sum(function ($item) {
     $quantity = (float) ($item['quantity'] ?? 0);
     $unitPrice = (float) ($item['unit_price'] ?? 0);
 
-    return $quantity * $unitPrice;
+    return round($quantity * $unitPrice, 2);
 });
 
 $itemDiscountFor = function (array $item): float {
@@ -631,55 +694,33 @@ $discountTotal = function (): float {
     return 0;
 };
 
-$taxTotal = fn () => collect($this->cart)->sum(function ($item) {
-    $quantity = (float) ($item['quantity'] ?? 0);
-    $taxPerUnit = (float) ($item['tax_amount'] ?? 0);
+$taxTotal = fn () => round(collect($this->cart)->sum(function ($item) {
+    return (float) ($item['quantity'] ?? 0) * (float) ($item['tax_amount'] ?? 0);
+}), 2);
 
-    return $quantity * $taxPerUnit;
-});
-
-$grandTotal = fn () => max(
-    0,
-    $this->subtotal()
-    - $this->discountTotal()
-    + $this->taxTotal()
-);
+$grandTotal = fn () => round(max(0, $this->subtotal() - $this->discountTotal() + $this->taxTotal()), 2);
 
 $paidTotal = fn () => collect($this->payments)
     ->reject(fn ($payment) => ($payment['payment_method'] ?? null) === 'credit')
     ->sum(fn ($payment) => (float) ($payment['amount'] ?? 0));
 
-$usesCreditPayment = fn () => collect($this->payments)->contains(fn ($payment) => ($payment['payment_method'] ?? null) === 'credit');
-
-$cancelUnassignedCreditWarning = function () {
-    $this->unassigned_credit_confirmed = false;
-    $this->dispatch('close-modal', 'unassigned-credit-warning');
-};
-
-$continueWithoutCustomer = function (InventoryService $inventory) {
-    if (! (bool) (InventorySettings::current()->allow_credit_sale_without_customer ?? true) || ! $this->canCreateUnassignedCreditSale()) {
-        $this->addError('customer_id', UiText::translate('Select a customer or create a customer before completing this credit sale.'));
-
-        return;
-    }
-
-    $this->unassigned_credit_confirmed = true;
-    $this->dispatch('close-modal', 'unassigned-credit-warning');
-    $this->completeSale($inventory);
-};
-
-$selectCustomerFromWarning = function () {
-    $this->dispatch('close-modal', 'unassigned-credit-warning');
-};
-
-$quickAddCustomerFromWarning = function () {
-    $this->dispatch('close-modal', 'unassigned-credit-warning');
-    $this->openQuickCustomerModal();
-};
+$usesCreditPayment = fn () => $this->credit_enabled || collect($this->payments)->contains(fn ($payment) => ($payment['payment_method'] ?? null) === 'credit');
 
 $resetCompletedSale = function () {
     $this->resetErrorBag();
     $this->source_quote_id = null;
+    $this->source_order_id = null;
+    $this->order_reference = '';
+    $this->order_customer_name = '';
+    $this->order_customer_phone = '';
+    $this->saved_order_notes = '';
+    $this->order_preview = [];
+    $this->order_date = '';
+    $this->order_default_paper = '';
+    $this->order_review = [];
+    $this->order_stock_warnings = [];
+    $this->reviewed_order_token = null;
+    $this->credit_enabled = false;
     $this->quote_reference = '';
     $this->reviewed_quote_token = null;
     $this->quote_warnings = [];
@@ -698,11 +739,7 @@ $resetCompletedSale = function () {
     $this->notes = '';
     $this->temporary_customer_name = '';
     $this->temporary_customer_phone = '';
-    $this->project_name = '';
-    $this->vehicle_number = '';
     $this->expected_payment_date = '';
-    $this->credit_notes = '';
-    $this->unassigned_credit_confirmed = false;
     $this->auto_payment_amount = '0';
     $this->payment_amount_manually_edited = false;
     $this->submission_token = (string) str()->uuid();
@@ -715,10 +752,13 @@ $updatedSaleDate = function (): void { $this->backdate_confirmed = false; };
 
 $quotationDiscount = protect(fn () => ['mode' => $this->discount_mode, 'type' => $this->order_discount_type, 'value' => $this->order_discount_value]);
 
-$quotationSnapshot = protect(function (): array {
+$quotationSnapshot = protect(function (bool $requireSelectedLocation = false): array {
+    $discount = $requireSelectedLocation && $this->source_order_id && ! $this->canApplyDiscount()
+        ? ['mode' => 'none'] : $this->quotationDiscount();
+
     return app(PosQuotationService::class)->prepare(
-        auth()->user(), (int) $this->branch_id, $this->cart, $this->sale_type, $this->quotationDiscount(),
-        $this->stock_location_id ? (int) $this->stock_location_id : null,
+        auth()->user(), (int) $this->branch_id, $this->cart, $this->sale_type, $discount,
+        $this->stock_location_id ? (int) $this->stock_location_id : null, $requireSelectedLocation,
     );
 });
 
@@ -916,6 +956,210 @@ $acceptQuotationReview = function (PosQuotationService $service) {
     $this->dispatch('close-modal', 'quotation-price-review');
 };
 
+$openPrintOrder = function (PosQuotationService $pricing) {
+    $user = auth()->user();
+    abort_unless($user->can('sales_orders.create') && $user->can('sales_orders.print')
+        && $user->canAccessBranch((int) $this->branch_id) && ! $this->source_order_id, 403);
+    $this->resetErrorBag(['order_name', 'order_phone', 'order_notes', 'order_paper', 'order_preview']);
+    $this->order_preview = [];
+    $this->order_name = '';
+    $this->order_phone = '';
+    $this->order_notes = '';
+    $this->order_date = $this->companyToday();
+    $this->order_paper = $this->order_default_paper = InventorySettings::receiptPaperSize(InventorySettings::current());
+    $this->dispatch('open-modal', 'print-sales-order');
+    try {
+        $customer = $pricing->customer($user, (int) $this->branch_id, $this->customer_id ? (int) $this->customer_id : null, required: false);
+        if ($this->customer_id && ! $customer) {
+            throw ValidationException::withMessages(['order_preview' => __('sales_orders.customer_unavailable')]);
+        }
+        $this->order_name = $customer?->name ?? '';
+        $this->order_phone = $customer?->phone ?? '';
+        $this->order_preview = Arr::except($this->quotationSnapshot(true), ['cart', 'shortages']);
+    } catch (ValidationException $exception) {
+        $this->addError('order_preview', $exception->validator->errors()->first());
+    }
+};
+
+$printOrder = function (SalesOrderService $orders) {
+    $user = auth()->user();
+    abort_unless($user->can('sales_orders.create') && $user->can('sales_orders.print') && ! $this->source_order_id, 403);
+    if (! $this->order_preview) {
+        $this->addError('order_preview', __('sales_orders.open_preview'));
+
+        return;
+    }
+    $this->resetErrorBag(['order_name', 'order_phone', 'order_notes', 'order_paper', 'order_preview']);
+    $this->validate(['order_paper' => 'required|in:'.implode(',', InventorySettings::RECEIPT_PAPER_SIZES)], attributes: ['order_paper' => __('sales_orders.paper_size')]);
+    try {
+        $order = $orders->create($user, (int) $this->branch_id, $this->customer_id ? (int) $this->customer_id : null,
+            $this->cart, $this->sale_type, $this->quotationDiscount(), $this->submission_token,
+            $this->stock_location_id ? (int) $this->stock_location_id : null,
+            ['order_name' => $this->order_name, 'order_phone' => $this->order_phone, 'order_notes' => $this->order_notes, 'order_paper' => $this->order_paper],
+            SalesOrderService::snapshotToken($this->order_preview));
+    } catch (ModelNotFoundException) {
+        $this->addError('order_preview', __('sales_orders.customer_unavailable'));
+
+        return;
+    } catch (ValidationException $exception) {
+        if ($exception->validator->errors()->has('order_preview')) {
+            $this->order_preview = Arr::except($this->quotationSnapshot(true), ['cart', 'shortages']);
+        }
+        throw $exception;
+    }
+    $printParameters = ['order' => $order->id, 'autoprint' => 1];
+    if ($this->order_paper !== $this->order_default_paper) {
+        $printParameters['paper'] = $this->order_paper;
+    }
+    $this->resetCompletedSale();
+    $this->redirectRoute('sales-orders.print', $printParameters);
+};
+
+$orderMatches = computed(function () {
+    $user = auth()->user();
+    $phrase = trim(mb_substr((string) $this->order_search, 0, 100));
+    if (! $user->can('sales_orders.convert') || mb_strlen($phrase) < 2) {
+        return collect();
+    }
+
+    return app(SalesOrderService::class)->visible($user)->where('status', 'awaiting_payment')
+        ->where(fn ($query) => $query->where('reference', 'like', "%{$phrase}%")->orWhere('customer_name', 'like', "%{$phrase}%")
+            ->orWhere('customer_phone', 'like', "%{$phrase}%"))
+        ->latest('id')->limit(10)->get(['id', 'reference', 'customer_name', 'customer_phone', 'total_amount', 'currency']);
+});
+
+$requestOrder = function (int $id) {
+    $user = auth()->user();
+    $service = app(SalesOrderService::class);
+    $this->resetErrorBag('order');
+    $this->dispatch('close-modal', 'find-sales-order');
+    try {
+        $order = $service->find($user, $id, 'sales_orders.convert');
+        $current = $service->restore($user, $order);
+    } catch (ModelNotFoundException) {
+        $this->addError('order', __('sales_orders.not_found'));
+
+        return;
+    } catch (ValidationException $exception) {
+        $this->addError('order', $exception->validator->errors()->first());
+
+        return;
+    }
+
+    $this->resetCompletedSale();
+    $this->branch_id = (string) $order->branch_id;
+    unset($this->posSaleLocations);
+    $this->stock_location_id = (string) $order->stock_location_id;
+    $customer = app(PosQuotationService::class)->customer($user, $order->branch_id, $order->customer_id, required: false);
+    $this->customer_id = (string) $customer?->id;
+    $this->order_customer_name = $order->customer_name ?? '';
+    $this->order_customer_phone = $order->customer_phone ?? '';
+    $this->saved_order_notes = $order->notes ?? '';
+    $this->cart = $current['cart'];
+    foreach ($current['saved'] as $index => $saved) {
+        $this->cart[$index]['unit_price'] = (string) $saved['unit_price'];
+        $this->cart[$index]['tax_amount'] = (string) $saved['pos_pricing']['tax_per_unit'];
+        if ((int) $this->cart[$index]['selling_unit_id'] !== (int) $saved['transaction_unit_id']) {
+            $this->cart[$index]['selling_unit'] = $saved['transaction_unit_name_snapshot'];
+        }
+        $this->cart[$index]['discount_type'] = $saved['pos_pricing']['discount_type'];
+        $this->cart[$index]['discount_value'] = (string) $saved['pos_pricing']['discount_value'];
+    }
+    $this->sale_type = $order->pricing['sale_type'];
+    $this->discount_mode = $order->pricing['mode'];
+    $this->order_discount_type = $order->pricing['type'];
+    $this->order_discount_value = (string) $order->pricing['value'];
+    $this->payments = [['payment_method' => \App\Services\PaymentMethodService::defaultValue(null, $order->branch_id), 'amount' => '0', 'reference_number' => '']];
+    $this->source_order_id = $order->id;
+    $this->order_reference = $order->reference;
+    $this->syncDefaultPaymentAmount();
+    $this->prepareSalesOrderReview($order, $current);
+    if (! request()->hasHeader('X-Livewire')) {
+        $this->savePosDraft();
+    }
+};
+
+$prepareSalesOrderReview = protect(function (SalesOrder $order, array $current) {
+    $this->order_stock_warnings = $current['shortages'];
+    $baseline = ['items' => $current['saved'], 'subtotal' => $order->subtotal, 'discount_amount' => $order->discount_amount,
+        'tax_amount' => $order->tax_amount, 'pos_pricing' => $order->pricing];
+    $token = SalesOrderService::snapshotToken($current);
+    $expected = $this->reviewed_order_token ?? SalesOrderService::snapshotToken($baseline);
+    if (hash_equals($expected, $token)
+        && ($this->canApplyDiscount() || $this->discount_mode === 'none')) {
+        $this->reviewed_order_token = $token;
+        if ($this->order_review) {
+            $this->dispatch('close-modal', 'review-sales-order');
+        }
+        $this->order_review = [];
+
+        return;
+    }
+
+    $this->reviewed_order_token = null;
+    $this->order_review = $current + ['saved_total' => $order->total_amount, 'currency' => $order->currency];
+    $this->dispatch('open-modal', 'review-sales-order');
+});
+
+$reviewSalesOrder = function () {
+    if (! $this->source_order_id) {
+        return;
+    }
+
+    $service = app(SalesOrderService::class);
+    try {
+        $order = $service->find(auth()->user(), $this->source_order_id, 'sales_orders.convert');
+        $service->ensureOpen($order);
+        $saved = $service->lines($order);
+        $current = $this->quotationSnapshot(true);
+        $service->ensureOriginalLocations($saved, $current['cart']);
+        $this->prepareSalesOrderReview($order, $current + ['saved' => $saved]);
+    } catch (ModelNotFoundException|ValidationException $exception) {
+        $this->reviewed_order_token = null;
+        $this->order_review = [];
+        $this->dispatch('close-modal', 'review-sales-order');
+        $this->addError('order', $exception instanceof ValidationException
+            ? $exception->validator->errors()->first()
+            : __('sales_orders.not_found'));
+    }
+};
+
+$acceptSalesOrderReview = function () {
+    if (! $this->source_order_id || ! $this->order_review) {
+        return;
+    }
+
+    try {
+        $user = auth()->user();
+        abort_unless($user->can('sales.create'), 403);
+        $service = app(SalesOrderService::class);
+        $order = $service->find($user, $this->source_order_id, 'sales_orders.convert');
+        $service->ensureOpen($order);
+        $snapshot = $this->quotationSnapshot(true);
+        $service->ensureOriginalLocations($this->order_review['saved'], $snapshot['cart']);
+    } catch (ModelNotFoundException|ValidationException) {
+        $this->reviewSalesOrder();
+
+        return;
+    }
+    if (SalesOrderService::snapshotToken($snapshot) !== SalesOrderService::snapshotToken($this->order_review)) {
+        $this->reviewSalesOrder();
+
+        return;
+    }
+
+    $this->reviewed_order_token = SalesOrderService::snapshotToken($snapshot);
+    $this->cart = $snapshot['cart'];
+    $this->discount_mode = $snapshot['pos_pricing']['mode'];
+    $this->order_discount_type = $snapshot['pos_pricing']['type'];
+    $this->order_discount_value = (string) $snapshot['pos_pricing']['value'];
+    $this->order_stock_warnings = $snapshot['shortages'];
+    $this->order_review = [];
+    $this->resetErrorBag(['order', 'sale']);
+    $this->syncDefaultPaymentAmount();
+    $this->dispatch('close-modal', 'review-sales-order');
+};
+
 $completeSale = function (InventoryService $inventory) {
     if ($this->processing) {
         return;
@@ -923,14 +1167,18 @@ $completeSale = function (InventoryService $inventory) {
 
     $this->processing = true;
     $this->sale_success_message = '';
+    $this->resetErrorBag();
 
     try {
+        if ($this->source_order_id && ! $this->reviewed_order_token) {
+            throw ValidationException::withMessages(['order' => __('sales_orders.review_required')]);
+        }
         $fallbackLocationId = filled($this->stock_location_id)
             ? (int) $this->stock_location_id
             : (int) ($this->allowedSaleLocations()->first()?->id ?? 0);
         foreach ($this->cart as $index => $item) {
             $this->cart[$index]['sale_type'] = $this->sale_type;
-            if (blank($item['stock_location_id'] ?? null) && $fallbackLocationId) {
+            if (blank($item['stock_location_id'] ?? null) && $fallbackLocationId && ! $this->source_order_id) {
                 $this->cart[$index]['stock_location_id'] = $fallbackLocationId;
             }
 
@@ -957,15 +1205,12 @@ $completeSale = function (InventoryService $inventory) {
             'cart.*.discount_type' => ['required_if:discount_mode,item', 'in:fixed,percentage'],
             'cart.*.discount_value' => ['required_if:discount_mode,item', 'numeric', 'min:0'],
             'cart.*.tax_amount' => ['required', 'numeric', 'min:0'],
-            'payments' => ['required', 'array', 'min:1'],
-            'payments.*.payment_method' => ['required', new \App\Rules\AvailablePaymentMethod(true)],
-            'payments.*.amount' => ['required', 'numeric', 'min:0'],
+            'payments' => ['array', 'max:24'],
+            'payments.*.payment_method' => ['required', new \App\Rules\AvailablePaymentMethod(true, (int) $this->branch_id)],
+            'payments.*.amount' => ['bail', 'required', 'numeric', 'decimal:0,2', 'min:0'],
             'temporary_customer_name' => ['nullable', 'string', 'max:255'],
             'temporary_customer_phone' => ['nullable', 'string', 'max:30'],
-            'project_name' => ['nullable', 'string', 'max:255'],
-            'vehicle_number' => ['nullable', 'string', 'max:255'],
             'expected_payment_date' => ['nullable', 'date'],
-            'credit_notes' => ['nullable', 'string', 'max:2000'],
         ]);
 
         $locations = $this->allowedSaleLocations()->keyBy('id');
@@ -1002,27 +1247,20 @@ $completeSale = function (InventoryService $inventory) {
             }
         }
 
-        if (collect($this->payments)->contains(fn ($payment) => $payment['payment_method'] === 'credit') && ! $this->canCreditSale()) {
-            throw ValidationException::withMessages(['payments' => UiText::translate('You are not authorized to create credit sales.')]);
+        if ($this->usesCreditPayment() && ! $this->canCreditSale()) {
+            throw ValidationException::withMessages(['payments' => __('sales_orders.credit_forbidden')]);
         }
-
-        if ($this->usesCreditPayment() && blank($this->customer_id) && ! $this->unassigned_credit_confirmed) {
-            if (! (bool) (InventorySettings::current()->allow_credit_sale_without_customer ?? true) || ! $this->canCreateUnassignedCreditSale()) {
-                throw ValidationException::withMessages(['customer_id' => UiText::translate('Select a customer or create a customer before completing this credit sale.')]);
-            }
-
-            $this->dispatch('open-modal', 'unassigned-credit-warning');
-
-            return;
+        $payments = array_values(array_filter($this->payments, fn ($row) => $row['payment_method'] !== 'credit'));
+        if ($this->usesCreditPayment()) {
+            $payments[] = ['payment_method' => 'credit', 'amount' => '0'];
         }
-
         if ($this->source_quote_id && ! $this->reviewed_quote_token) {
             throw ValidationException::withMessages(['quotation' => __('pos_quotations.review_required')]);
         }
 
         $sale = $inventory->completeSale(
             $this->cart,
-            $this->payments,
+            $payments,
             $this->customer_id ? (int) $this->customer_id : null,
             (int) ($this->stock_location_id ?: $this->cart[0]['stock_location_id']),
             (int) $this->branch_id,
@@ -1030,12 +1268,7 @@ $completeSale = function (InventoryService $inventory) {
             $this->notes,
             false,
             [
-                'temporary_customer_name' => $this->temporary_customer_name ?: null,
-                'temporary_customer_phone' => $this->temporary_customer_phone ?: null,
-                'project_name' => $this->project_name ?: null,
-                'vehicle_number' => $this->vehicle_number ?: null,
                 'expected_payment_date' => $this->expected_payment_date ?: null,
-                'credit_notes' => $this->credit_notes ?: null,
             ],
             $this->submission_token,
             dateDetails: ['sale_date' => $this->sale_date, 'backdate_confirmed' => $this->backdate_confirmed],
@@ -1046,6 +1279,9 @@ $completeSale = function (InventoryService $inventory) {
             ],
             sourceQuotationId: $this->source_quote_id,
             quotationReview: $this->reviewed_quote_token,
+            sourceOrderId: $this->source_order_id,
+            orderReview: $this->reviewed_order_token,
+            posCheckout: true,
         );
 
         $showReceipt = (bool) InventorySettings::current()->show_receipt_after_sale;
@@ -1056,23 +1292,20 @@ $completeSale = function (InventoryService $inventory) {
             $this->sale_success_message = __('feedback.sale_completed_ready', ['number' => $sale->sale_number]);
         }
     } catch (ValidationException $exception) {
-        $message = $exception->validator->errors()->first()
-            ?: __('feedback.sale_incomplete');
-
-        // Re-declare the field errors ourselves (instead of letting the exception
-        // propagate) so we can also guarantee a "sale" fallback error: Livewire's
-        // own ValidationException handling replaces the *entire* error bag with
-        // $exception->validator->errors(), which would silently drop it.
-        foreach ($exception->validator->errors()->messages() as $key => $messages) {
-            foreach ($messages as $fieldMessage) {
-                $this->addError($key, $fieldMessage);
+        $errors = $exception->errors();
+        foreach ($errors as $key => $messages) {
+            foreach ($messages as $message) {
+                $this->addError($key, $message);
             }
         }
-        $this->addError('sale', $message);
+        if ($this->source_order_id && in_array(__('sales_orders.review_required'), $errors['order'] ?? [], true)) {
+            $this->reviewSalesOrder();
+        }
 
-        // session flash alone is invisible here: it renders in the layout, which is
-        // outside the Livewire component's DOM and isn't touched by this AJAX response.
-        session()->flash('error', $message);
+        $firstField = array_key_first($errors);
+        if (! in_array($firstField, ['payments', 'customer_id', 'order'], true) && ! str_starts_with($firstField ?? '', 'payments.')) {
+            $this->addError('sale', $exception->validator->errors()->first() ?: __('feedback.sale_incomplete'));
+        }
     } catch (Throwable $exception) {
         report($exception);
         $message = __('feedback.sale_incomplete').' '.\App\Support\UiText::feedback($exception->getMessage());
@@ -1094,8 +1327,14 @@ $completeSale = function (InventoryService $inventory) {
         $allowedLocations = $this->allowedSaleLocations();
         $selectedSaleLocation = $this->currentSaleLocation();
         $locationReady = $allowedLocations->isNotEmpty();
-        $selectedCustomer = $customer_id ? Customer::query()->find($customer_id) : null;
-        $remainingCredit = max(0, $this->grandTotal() - $this->paidTotal());
+        $creditEnabled = $this->usesCreditPayment();
+        $paidAmount = $this->paidTotal();
+        $remainingCredit = max(0, round($this->grandTotal() - $paidAmount, 2));
+        $selectedCustomer = $creditEnabled && $remainingCredit > 0 && $customer_id
+            ? Customer::query()->where('company_id', auth()->user()->company_id)->where('branch_id', $branch_id)
+                ->where('status', 'active')->where(fn ($query) => $query->whereNull('is_system_customer')->orWhere('is_system_customer', false))
+                ->find($customer_id)
+            : null;
     @endphp
 
     <x-page-header title="{{ __('application.pos_sales_450223da') }}" description="{{ __('application.build_one_sale_from_any_authorised_selling_location_7444c542') }}" :breadcrumbs="['Dashboard' => route('dashboard'), 'POS Sales' => null]" />
@@ -1117,6 +1356,21 @@ $completeSale = function (InventoryService $inventory) {
         </div>
     @endif
     @error('quotation') <div role="alert" class="mb-4 rounded-lg bg-red-50 p-3 text-sm text-red-900 dark:bg-red-950 dark:text-red-100">{{ $message }}</div> @enderror
+    @can('sales_orders.convert')
+        <button type="button" x-data x-on:click="$dispatch('open-modal', 'find-sales-order')" class="mb-3 rounded-lg border px-3 py-2 text-sm font-bold">{{ __('sales_orders.find') }}</button>
+    @endcan
+    @if($source_order_id)
+        <div data-testid="pos-source-order" role="status" class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-300 p-3 text-sm font-bold">
+            <span>{{ __('sales_orders.order') }} {{ $order_reference }}</span>
+            @if ($order_review)
+                <button type="button" wire:click="reviewSalesOrder" class="rounded-lg border px-3 py-2">{{ __('sales_orders.review') }}</button>
+            @endif
+        </div>
+        @foreach ($order_stock_warnings as $warning)
+            <p role="alert" class="mb-2 rounded-lg bg-amber-50 p-3 text-sm font-semibold text-amber-900 dark:bg-amber-950 dark:text-amber-100">{{ $warning }}</p>
+        @endforeach
+    @endif
+    @error('order')<p role="alert" class="erp-error mb-3">{{ $message }}</p>@enderror
     @if ($source_quote_id)
         <section class="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:bg-amber-950 dark:text-amber-100">
             <p class="font-bold">{{ $quote_reference }}</p>
@@ -1302,7 +1556,7 @@ $completeSale = function (InventoryService $inventory) {
         <x-card :title="__('application.cart_payment_66e3b030')" class="xl:sticky xl:top-24 xl:max-h-[calc(100vh-7rem)] xl:overflow-y-auto">
             <div class="space-y-3">
                 <div class="flex gap-2">
-                    <select wire:model="customer_id" class="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-navy-950">
+                    <select wire:model.live="customer_id" class="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-navy-950">
                         <option value="">{{ $t(__('application.walk_in_customer_90cd7712')) }}</option>
                         @foreach (Customer::where('status', 'active')->where(fn ($query) => $query->where('is_system_customer', false)->orWhereNull('is_system_customer'))->orderBy('name')->get() as $customer)
                             <option value="{{ $customer->id }}">{{ $customer->displayName() }} / {{ \App\Support\UiText::label($customer->customer_type) }}</option>
@@ -1312,7 +1566,21 @@ $completeSale = function (InventoryService $inventory) {
                         +
                     </button>
                 </div>
-                @error('customer_id') <p class="text-sm font-semibold text-red-600">{{ $message }}</p> @enderror
+                @if ($source_order_id && $order_customer_name !== '')
+                    <div data-testid="pos-order-customer" class="break-words rounded-lg bg-slate-100 p-2 text-sm dark:bg-slate-800">
+                        <span>{{ __('sales_orders.customer_name') }}</span>
+                        <strong>{{ $order_customer_name }}</strong>
+                        @if ($order_customer_phone !== '')<span class="block">{{ $order_customer_phone }}</span>@endif
+                        @if ($saved_order_notes !== '')
+                            <p class="mt-1 whitespace-pre-wrap">{{ __('sales_orders.notes') }} · {{ $saved_order_notes }}</p>
+                        @endif
+                    </div>
+                @endif
+                @if ($errors->has('customer_id'))
+                    <p role="alert" class="text-sm font-semibold text-red-700 dark:text-red-300">{{ $errors->first('customer_id') }}</p>
+                @elseif ($creditEnabled && $remainingCredit > 0 && ! $selectedCustomer)
+                    <p class="text-sm font-semibold text-amber-800 dark:text-amber-200">{{ __('sales_orders.customer_required') }}</p>
+                @endif
                 <section data-pos-section="sale-date" class="rounded-lg border border-slate-200 p-3 dark:border-slate-700">
                     <label for="pos-sale-date" class="block text-xs font-black uppercase tracking-wide text-slate-600 dark:text-slate-300">{{ __('sale_dates.label') }}</label>
                     <div class="mt-2 flex gap-2">
@@ -1347,20 +1615,15 @@ $completeSale = function (InventoryService $inventory) {
                     @error('discount_mode') <p class="mt-2 text-xs font-semibold text-red-600">{{ $message }}</p> @enderror
                 </section>
 
-                @if ($this->usesCreditPayment())
-                    <div class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-100">
-                        @if ($selectedCustomer)
-                            <div class="flex justify-between gap-3"><span>{{ $t(__('application.customer_0e85749a')) }}</span><span class="font-black text-right">{{ $selectedCustomer->name }}</span></div>
-                            <div class="mt-1 flex justify-between gap-3"><span>{{ $t(__('terminology.current_outstanding_balance_6ac2c36b')) }}</span><span class="font-black">TZS {{ \App\Support\NumberFormatter::money($selectedCustomer->balance_amount) }}</span></div>
-                        @else
-                            <span class="inline-flex rounded-full bg-amber-200 px-2.5 py-1 text-xs font-black text-amber-900 dark:bg-amber-400/20 dark:text-amber-100">{{ $t(__('terminology.unassigned_credit_sale_4751f151')) }}</span>
-                        @endif
-                        <div class="mt-2 grid gap-1">
-                            <div class="flex justify-between gap-3"><span>{{ $t(__('application.sale_total_869b9ea6')) }}</span><span class="font-black">TZS {{ \App\Support\NumberFormatter::money($this->grandTotal()) }}</span></div>
-                            <div class="flex justify-between gap-3"><span>{{ $t(__('terminology.amount_paid_now_f0f8eccc')) }}</span><span class="font-black">TZS {{ \App\Support\NumberFormatter::money($this->paidTotal()) }}</span></div>
-                            <div class="flex justify-between gap-3"><span>{{ $t(__('terminology.remaining_credit_a500029f')) }}</span><span class="font-black">TZS {{ \App\Support\NumberFormatter::money($remainingCredit) }}</span></div>
+                @if ($creditEnabled && $remainingCredit > 0)
+                    @if ($selectedCustomer)
+                        <div class="flex flex-wrap justify-between gap-2 rounded-lg border border-slate-200 p-3 text-sm dark:border-slate-700">
+                            <span>{{ $t(__('terminology.current_outstanding_balance_6ac2c36b')) }}</span>
+                            <strong>TZS {{ \App\Support\NumberFormatter::money($selectedCustomer->balance_amount) }}</strong>
                         </div>
-                    </div>
+                    @endif
+                    <label class="erp-label">{{ __('sales_orders.due') }}<input type="date" wire:model="expected_payment_date" class="erp-input mt-1"></label>
+                    @error('expected_payment_date')<p class="erp-error">{{ $message }}</p>@enderror
                 @endif
 
                 @foreach ($cart as $index => $item)
@@ -1416,7 +1679,10 @@ $completeSale = function (InventoryService $inventory) {
                         </label>
                         <label class="mt-3 block min-w-0 text-[11px] font-black uppercase tracking-wide text-slate-500 dark:text-slate-400">
                             {{ __('application.selling_from_6a9ed70b') }}
-                            <select wire:change="changeLineLocation({{ $index }}, $event.target.value)" wire:loading.attr="disabled" wire:target="changeLineLocation" class="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-sm font-semibold normal-case tracking-normal text-slate-900 disabled:cursor-wait disabled:opacity-60 dark:border-slate-700 dark:bg-navy-950 dark:text-white">
+                            <select wire:change="changeLineLocation({{ $index }}, $event.target.value)" wire:loading.attr="disabled" wire:target="changeLineLocation" @disabled($source_order_id) class="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-sm font-semibold normal-case tracking-normal text-slate-900 disabled:opacity-60 dark:border-slate-700 dark:bg-navy-950 dark:text-white">
+                                @if (!$selectedLineLocation && filled($item['stock_location_name'] ?? null))
+                                    <option value="{{ $item['stock_location_id'] }}" selected>{{ $item['stock_location_name'] }}</option>
+                                @endif
                                 @foreach($lineLocationBalances as $locationBalance)
                                     <option value="{{ $locationBalance['id'] }}" @selected((int)($item['stock_location_id'] ?? 0)===(int)$locationBalance['id'])>{{ $locationBalance['name'] }} · {{ \App\Support\NumberFormatter::quantity($usesDirectConversion ? $locationBalance['stock'] / $conversionFactor : $locationBalance['stock'] * $conversionFactor) }} {{ $sellingUnitLabel }}</option>
                                 @endforeach
@@ -1495,9 +1761,19 @@ $completeSale = function (InventoryService $inventory) {
                     <div class="flex justify-between"><span>{{ $t(__('application.discount_b524936d')) }}</span><span>TZS {{ \App\Support\NumberFormatter::money($this->discountTotal()) }}</span></div>
                     <div class="flex justify-between"><span>{{ $t(__('application.tax_vat_5b85846e')) }}</span><span>TZS {{ \App\Support\NumberFormatter::money($this->taxTotal()) }}</span></div>
                     <div class="flex justify-between text-lg font-black"><span>{{ $t(__('application.grand_total_91faafb1')) }}</span><span>TZS {{ \App\Support\NumberFormatter::money($this->grandTotal()) }}</span></div>
-                    <div class="flex justify-between"><span>{{ $t(__('application.paid_dc9d4584')) }}</span><span>TZS {{ \App\Support\NumberFormatter::money($this->paidTotal()) }}</span></div>
-                    @if ($this->paidTotal() < $this->grandTotal())
-                        <div class="flex justify-between"><span>{{ $t(__('application.balance_90eef613')) }}</span><span>TZS {{ \App\Support\NumberFormatter::money($this->grandTotal() - $this->paidTotal()) }}</span></div>
+                    <div data-testid="pos-amount-paid" class="flex flex-wrap justify-between gap-x-3 font-bold text-emerald-700 dark:text-emerald-300">
+                        <span>{{ __('sales_orders.amount_paid') }}</span><span>TZS {{ \App\Support\NumberFormatter::money($paidAmount) }}</span>
+                    </div>
+                    <div data-testid="pos-outstanding" class="flex flex-wrap justify-between gap-x-3 {{ $remainingCredit > 0 ? 'font-bold text-red-700 dark:text-red-300' : '' }}">
+                        <span>{{ __('sales_orders.outstanding') }}</span><span>TZS {{ \App\Support\NumberFormatter::money($remainingCredit) }}</span>
+                    </div>
+                    @if ($creditEnabled && $remainingCredit > 0)
+                        <p data-testid="pos-credit-status" role="status" class="inline-flex rounded-full bg-amber-100 px-3 py-1 text-xs font-bold text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+                            {{ __($paidAmount > 0 ? 'sales_orders.partial' : 'sales_orders.full_credit') }}
+                        </p>
+                    @endif
+                    @if($this->paidTotal() > $this->grandTotal())
+                        <div class="flex justify-between"><span>{{ __('sales_orders.change') }}</span><span>TZS {{ \App\Support\NumberFormatter::money($this->paidTotal() - $this->grandTotal()) }}</span></div>
                     @endif
                 </div>
 
@@ -1505,26 +1781,44 @@ $completeSale = function (InventoryService $inventory) {
                     @foreach ($payments as $index => $payment)
                         <div class="grid grid-cols-[1fr_1fr_auto] gap-2">
                             @if (($payment['payment_method'] ?? null) === 'credit')<span class="text-sm font-bold">{{ __('payments.credit') }}</span>@else
-                            <select wire:model.live="payments.{{ $index }}.payment_method" wire:change="syncDefaultPaymentAmount" class="rounded-lg border border-slate-200 bg-white px-2 py-2 text-sm dark:border-slate-700 dark:bg-navy-950"><x-payment-method-options :branch-id="\App\Support\InventorySettings::branchId()" /></select>@endif
-                            <span data-money-field wire:ignore class="block min-w-0">
-                                <input type="text" inputmode="decimal" data-money-display class="w-full rounded-lg border border-slate-200 px-2 py-2 text-sm dark:border-slate-700 dark:bg-navy-950">
-                                <input type="hidden" data-money-value data-money-manual-flag="payment_amount_manually_edited" value="{{ $payment['amount'] ?? '' }}" wire:model.live="payments.{{ $index }}.amount">
-                            </span>
+                            <select wire:model.live="payments.{{ $index }}.payment_method" wire:change="syncDefaultPaymentAmount" class="min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-2 text-sm dark:border-slate-700 dark:bg-navy-950"><x-payment-method-options :branch-id="$branch_id" /></select>@endif
+                            @if(($payment['payment_method'] ?? null) !== 'credit')
+                                <input type="number" min="0" step="0.01" inputmode="decimal" aria-label="{{ __('sales_orders.amount_paid') }}"
+                                    wire:model.live.debounce.250ms="payments.{{ $index }}.amount" class="min-w-0 w-full rounded-lg border border-slate-200 px-2 py-2 text-sm dark:border-slate-700 dark:bg-navy-950">
+                            @endif
                             <button wire:click="removePayment({{ $index }})" type="button" class="rounded-lg border border-slate-200 px-2 text-xs font-bold dark:border-slate-700">X</button>
                         </div>
                     @endforeach
-                    @error('payments') <p class="text-sm font-semibold text-red-600">{{ $message }}</p> @enderror
-                    @error('payments.*.amount') <p class="text-sm font-semibold text-red-600">{{ $message }}</p> @enderror
-                    <button type="button" wire:click="addPayment" class="rounded-lg border border-slate-200 px-3 py-2 text-sm font-bold dark:border-slate-700">{{ $t(__('application.add_payment_b5118402')) }}</button>
-                    @if($this->canCreditSale())<button type="button" wire:click="addCreditBalance" class="rounded-lg border px-3 py-2 text-sm font-bold">{{ __('payments.credit') }}</button>@endif
+                    @foreach (collect($errors->get('payments.*'))->flatten()->merge($errors->get('payments'))->unique() as $paymentError)
+                        <p data-testid="pos-payment-error" role="alert" class="text-sm font-semibold text-red-700 dark:text-red-300">{{ $paymentError }}</p>
+                    @endforeach
+                    <div class="flex flex-wrap items-start gap-2">
+                        <button type="button" wire:click="addPayment" class="rounded-lg border border-slate-200 px-3 py-2 text-sm font-bold dark:border-slate-700">{{ $t(__('application.add_payment_b5118402')) }}</button>
+                        @if($this->canCreditSale())
+                            <button type="button" wire:click="addCreditBalance" wire:loading.attr="disabled" wire:target="addCreditBalance"
+                                aria-pressed="{{ $creditEnabled ? 'true' : 'false' }}"
+                                class="flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-3 py-2 text-left text-sm font-bold disabled:opacity-60 {{ $creditEnabled ? 'border-emerald-700 bg-emerald-50 text-emerald-900 dark:border-emerald-500 dark:bg-emerald-950 dark:text-emerald-100' : 'border-slate-300 bg-white text-slate-800 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100' }}">
+                                <span>{{ __('payments.credit') }}</span>
+                                <span class="rounded-full px-2 py-0.5 text-xs {{ $creditEnabled ? 'bg-emerald-700 text-white' : 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-100' }}">
+                                    {{ __($creditEnabled ? 'sales_orders.credit_on' : 'sales_orders.credit_off') }}
+                                </span>
+                            </button>
+                        @endif
+                    </div>
                 </div>
 
                 @error('sale') <p class="text-sm font-semibold text-red-600">{{ $message }}</p> @enderror
+                <div class="flex flex-wrap gap-2">
                 @if(auth()->user()->can('sms.send') && auth()->user()->can('quotations.send') && auth()->user()->can('quotations.create'))
                     <button type="button" data-testid="pos-sms-action" wire:click="openQuotationSms" wire:loading.attr="disabled" @disabled($cart === []) class="rounded-xl bg-blue-700 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">
                         {{ __('sms.send') }}
                     </button>
                 @endif
+                @if(auth()->user()->can('sales_orders.create') && auth()->user()->can('sales_orders.print'))
+                    <button type="button" data-testid="pos-print-order" wire:click="openPrintOrder" wire:loading.attr="disabled"
+                        @disabled(!$cart || $source_order_id) class="rounded-xl border border-blue-500 px-4 py-2.5 text-sm font-bold text-blue-700 dark:text-blue-200 disabled:opacity-50">{{ __('sales_orders.print') }}</button>
+                @endif
+                </div>
                 @can('quotations.create')
                     <button type="button" data-testid="open-pos-quote" wire:click="openQuote" wire:loading.attr="disabled"
                         @disabled(!$cart || $processing)
@@ -1538,12 +1832,12 @@ $completeSale = function (InventoryService $inventory) {
                     type="button"
                     wire:click="completeSale"
                     wire:loading.attr="disabled"
-                    wire:target="completeSale,continueWithoutCustomer,cart,payments"
+                    wire:target="completeSale,cart,payments"
                     @disabled($processing)
                     class="w-full rounded-xl bg-build-orange px-4 py-3 font-black text-white shadow-lg shadow-orange-500/20 disabled:cursor-wait disabled:opacity-60"
                 >
-                    <span wire:loading.remove wire:target="completeSale,continueWithoutCustomer">{{ $t(__('application.complete_sale_ebdd2780')) }}</span>
-                    <span wire:loading wire:target="completeSale,continueWithoutCustomer">{{ __('application.processing_272bc02e') }}</span>
+                    <span wire:loading.remove wire:target="completeSale">{{ $t(__('application.complete_sale_ebdd2780')) }}</span>
+                    <span wire:loading wire:target="completeSale">{{ __('application.processing_272bc02e') }}</span>
                 </button>
             </div>
         </x-card>
@@ -1554,7 +1848,7 @@ $completeSale = function (InventoryService $inventory) {
             type="button"
             wire:click="completeSale"
             wire:loading.attr="disabled"
-            wire:target="completeSale,continueWithoutCustomer,cart,payments"
+            wire:target="completeSale,cart,payments"
             @disabled($processing)
             class="flex w-full items-center justify-between rounded-xl bg-build-orange px-4 py-3 font-black text-white disabled:cursor-wait disabled:opacity-60"
         >
@@ -1567,33 +1861,7 @@ $completeSale = function (InventoryService $inventory) {
         @include('livewire.quotations.sms-modal')
     @endif
     @include('livewire.pos.quotation-modals')
-
-    <x-modal name="unassigned-credit-warning" maxWidth="2xl">
-        <div class="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
-            <h2 class="text-lg font-black text-slate-900 dark:text-white">{{ $t(__('terminology.customer_not_selected_76bdea35')) }}</h2>
-            <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">{{ $t(__('terminology.this_sale_will_be_recorded_as_unassigned_credit_it_may_be_assigned_to_the_c_fa2e28d8')) }}</p>
-        </div>
-        <div class="px-5 py-5">
-            <div class="grid gap-3 sm:grid-cols-2">
-                <x-form-input label="{{ __('application.customer_name_75636316') }}" name="temporary_customer_name" wire:model="temporary_customer_name" />
-                <x-form-input label="{{ __('application.phone_number_ab25d61b') }}" name="temporary_customer_phone" wire:model="temporary_customer_phone" />
-                <x-form-input label="{{ __('application.site_or_project_name_91621028') }}" name="project_name" wire:model="project_name" />
-                <x-form-input label="{{ __('application.vehicle_number_8dc10331') }}" name="vehicle_number" wire:model="vehicle_number" />
-                <x-form-input label="{{ __('application.expected_payment_date_ca24c671') }}" name="expected_payment_date" type="date" wire:model="expected_payment_date" />
-                <label class="block text-sm font-bold text-slate-700 dark:text-slate-200 sm:col-span-2">
-                    {{ $t(__('application.notes_70440046')) }}
-                    <textarea wire:model="credit_notes" class="mt-1 block min-h-24 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-navy-950"></textarea>
-                    @error('credit_notes') <span class="text-xs text-red-600">{{ $message }}</span> @enderror
-                </label>
-            </div>
-            <div class="mt-5 flex flex-wrap justify-end gap-2">
-                <button type="button" wire:click="selectCustomerFromWarning" class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-black dark:border-slate-700">{{ $t(__('terminology.select_customer_80b02e00')) }}</button>
-                <button type="button" wire:click="quickAddCustomerFromWarning" class="rounded-xl border border-cyan-200 bg-cyan-50 px-4 py-2.5 text-sm font-black text-cyan-700 dark:border-cyan-500/30 dark:bg-cyan-500/10 dark:text-cyan-100">{{ $t(__('terminology.quick_add_customer_1c08ed8c')) }}</button>
-                <button type="button" wire:click="continueWithoutCustomer" class="rounded-xl bg-build-orange px-4 py-2.5 text-sm font-black text-white shadow-lg shadow-orange-500/25">{{ $t(__('terminology.continue_without_customer_83c2ee0e')) }}</button>
-                <button type="button" wire:click="cancelUnassignedCreditWarning" class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-black dark:border-slate-700">{{ $t(__('application.cancel_77dfd213')) }}</button>
-            </div>
-        </div>
-    </x-modal>
+    @include('livewire.pos.sales-order-modals')
 
     <x-modal name="quick-customer" maxWidth="3xl">
         <div class="flex items-start justify-between gap-4 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
@@ -1634,7 +1902,7 @@ $completeSale = function (InventoryService $inventory) {
 
                 <label class="block text-sm font-bold text-slate-700 dark:text-slate-200">
                     {{ $t(__('application.branch_1627510b')) }}
-                    <select wire:model="quick_customer_branch_id" class="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-navy-950" @disabled(\App\Support\BranchAccess::restricted())>
+                    <select wire:model="quick_customer_branch_id" class="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-navy-950" @disabled($source_order_id || \App\Support\BranchAccess::restricted())>
                         <option value="">{{ $t(__('application.global_customer_20d38e15')) }}</option>
                         @foreach (Branch::orderBy('name')->get() as $branch)
                             <option value="{{ $branch->id }}">{{ $branch->name }}</option>

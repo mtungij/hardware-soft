@@ -317,7 +317,7 @@ function posCreditScenario(): array
     return [$admin, $branch, $dispensing, $product, $customer];
 }
 
-test('credit sale without customer shows unassigned confirmation', function () {
+test('POS rejects outstanding credit without a registered customer', function () {
     [$admin, $branch, $dispensing, $product] = posCreditScenario();
     $this->actingAs($admin);
 
@@ -336,45 +336,29 @@ test('credit sale without customer shows unassigned confirmation', function () {
         ]])
         ->set('payments', [['payment_method' => 'credit', 'amount' => '100', 'reference_number' => '']])
         ->call('completeSale')
-        ->assertDispatched('open-modal')
-        ->assertSee('Customer Not Selected')
-        ->assertSee('Continue Without Customer');
+        ->assertHasErrors(['customer_id'])
+        ->assertSee(__('sales_orders.customer_required'));
+    expect(Sale::count())->toBe(0);
 });
 
-test('continue without customer completes sale with system customer', function () {
-    [$admin, $branch, $dispensing, $product] = posCreditScenario();
+test('selecting a registered customer preserves tender before posting an outstanding sale', function () {
+    [$admin, $branch, $dispensing, $product, $customer] = posCreditScenario();
+    $customer->update(['credit_limit' => 1000]);
     $this->actingAs($admin);
 
     Volt::test('pos.index')
-        ->set('stock_location_id', (string) $dispensing->id)
-        ->set('customer_id', '')
-        ->set('temporary_customer_name', 'Site Foreman')
-        ->set('temporary_customer_phone', '+255700111222')
-        ->set('project_name', 'Warehouse Extension')
-        ->set('vehicle_number', 'T123 ABC')
-        ->set('cart', [[
-            'product_id' => $product->id,
-            'name' => $product->name,
-            'sku' => $product->sku,
-            'sale_type' => 'retail',
-            'quantity' => '1',
-            'unit_price' => '100',
-            'discount_amount' => '0',
-            'tax_amount' => '0',
-        ]])
-        ->set('payments', [['payment_method' => 'credit', 'amount' => '100', 'reference_number' => '']])
-        ->call('continueWithoutCustomer');
+        ->call('addProduct', $product->id, $dispensing->id)
+        ->set('payments.0.amount', '20')
+        ->call('addCreditBalance')
+        ->call('completeSale')->assertHasErrors('customer_id')
+        ->set('customer_id', (string) $customer->id)
+        ->assertSet('payments.0.amount', '20')
+        ->call('completeSale')->assertHasNoErrors();
 
-    $sale = Sale::query()->latest('id')->firstOrFail();
-    $systemCustomer = Customer::withoutGlobalScopes()->where('company_id', $branch->company_id)->where('branch_id', $branch->id)->where('is_unassigned_credit_customer', true)->firstOrFail();
-
-    expect($sale->customer_id)->toBe($systemCustomer->id);
-    expect($sale->credit_customer_unassigned)->toBeTrue();
-    expect($sale->credit_assignment_status)->toBe('unassigned');
-    expect($sale->temporary_customer_name)->toBe('Site Foreman');
-    expect($sale->temporary_customer_phone)->toBe('+255700111222');
-    expect((float) $systemCustomer->fresh()->balance_amount)->toBe(100.0);
-    expect(StockMovement::where('reference_type', Sale::class)->where('reference_id', $sale->id)->where('movement_type', 'sale_out')->exists())->toBeTrue();
+    $sale = Sale::sole();
+    expect($sale->customer_id)->toBe($customer->id)
+        ->and($sale->payment_status)->toBe('partial')
+        ->and($sale->payments()->sole()->amount)->toBe('20.00');
 });
 
 test('company setting can require selecting a customer for credit sale', function () {
@@ -518,7 +502,7 @@ test('pos preserves manually entered amount received and recalculates change', f
         ->call('syncDefaultPaymentAmount')
         ->assertSet('payments.0.amount', '60000')
         ->assertSee('TZS 2,000')
-        ->assertDontSee('Change');
+        ->assertSee(__('sales_orders.change'));
 });
 
 function fractionalPipeScenario(): array

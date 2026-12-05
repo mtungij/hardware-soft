@@ -218,7 +218,11 @@ $setTab = fn (string $tab) => $this->activeTab = $tab;
                     <tr>
                         <td class="px-4 py-3">{{ $payment->payment_date?->locale(app()->getLocale())->translatedFormat('M d, Y') }}</td>
                         <td class="px-4 py-3">{{ $payment->created_at?->format('H:i') }}</td>
-                        <td class="px-4 py-3 font-mono text-xs">{{ $payment->receipt_number ?: 'PAY-'.$payment->id }}</td>
+                        <td class="px-4 py-3 font-mono text-xs">@if(auth()->user()->canAny(['receive customer payments', 'view customer statements', 'approve customer receipts']))
+                            <a href="{{ route('customer-payments.receipt', $payment) }}" class="underline">{{ $payment->receipt_number ?: 'PAY-'.$payment->id }}</a>
+                        @else
+                            {{ $payment->receipt_number ?: 'PAY-'.$payment->id }}
+                        @endif</td>
                         <td class="px-4 py-3 text-right font-black">{{ $money($payment->amount) }}</td>
                         <td class="px-4 py-3">{{ $payment->paymentMethodLabel() }}</td>
                         <td class="px-4 py-3">{{ $payment->reference_number ?: '-' }}</td>

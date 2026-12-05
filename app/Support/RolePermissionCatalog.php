@@ -38,6 +38,9 @@ class RolePermissionCatalog
 
     public static function label(string $name): string
     {
+        if (str_starts_with($name, 'sales_orders.')) {
+            return __('sales_orders.permissions.'.substr($name, strlen('sales_orders.')));
+        }
         if (str_starts_with($name, 'sms.')) {
             return __('sms.permissions.'.str_replace('.', '_', substr($name, 4)));
         }

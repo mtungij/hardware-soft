@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Branch;
+use App\Models\Company;
 use App\Models\Customer;
 use App\Models\DocumentSequence;
 use App\Models\GoodsReceivingNote;
@@ -302,17 +303,16 @@ class InventoryService
         return 'TRF-'.now()->format('Ymd').'-'.str_pad((string) (StockTransfer::whereDate('created_at', today())->count() + 1), 4, '0', STR_PAD_LEFT);
     }
 
-    public function generateSaleNumber(): string
+    private function generateSaleNumber(int $companyId): string
     {
+        // Serialize company sequences across branches and use a current read after waiting for the lock.
+        Company::withoutGlobalScopes()->whereKey($companyId)->lockForUpdate()->firstOrFail();
         $prefix = 'SALE-'.now()->format('Ymd').'-';
-        $nextNumber = Sale::whereDate('created_at', today())->count() + 1;
+        $last = Sale::withoutGlobalScopes()->where('company_id', $companyId)->where('sale_number', 'like', $prefix.'%')
+            ->orderByRaw('LENGTH(sale_number) DESC')->orderByDesc('sale_number')->lockForUpdate()->value('sale_number');
+        $number = $last ? (int) substr($last, strlen($prefix)) + 1 : 1;
 
-        do {
-            $saleNumber = $prefix.str_pad((string) $nextNumber, 4, '0', STR_PAD_LEFT);
-            $nextNumber++;
-        } while (Sale::where('sale_number', $saleNumber)->exists());
-
-        return $saleNumber;
+        return $prefix.str_pad((string) $number, 4, '0', STR_PAD_LEFT);
     }
 
     public function directStockIn(array $data, int $createdBy): StockMovement
@@ -540,9 +540,9 @@ class InventoryService
      * @param  array<int, array<string, mixed>>  $cart
      * @param  array<int, array<string, mixed>>  $payments
      */
-    public function completeSale(array $cart, array $payments, ?int $customerId, int $stockLocationId, int $branchId, int $createdBy, ?string $notes = null, bool $overrideCreditLimit = false, array $creditDetails = [], ?string $idempotencyKey = null, bool $useApprovedSnapshotPrices = false, array $additionalCharges = [], array $discountDetails = [], array $dateDetails = [], ?int $sourceQuotationId = null, ?string $quotationReview = null): Sale
+    public function completeSale(array $cart, array $payments, ?int $customerId, int $stockLocationId, int $branchId, int $createdBy, ?string $notes = null, bool $overrideCreditLimit = false, array $creditDetails = [], ?string $idempotencyKey = null, bool $useApprovedSnapshotPrices = false, array $additionalCharges = [], array $discountDetails = [], array $dateDetails = [], ?int $sourceQuotationId = null, ?string $quotationReview = null, ?int $sourceOrderId = null, ?string $orderReview = null, bool $posCheckout = false): Sale
     {
-        return DB::transaction(function () use ($cart, $payments, $customerId, $stockLocationId, $branchId, $createdBy, $notes, $creditDetails, $idempotencyKey, $useApprovedSnapshotPrices, $additionalCharges, $discountDetails, $dateDetails, $sourceQuotationId, $quotationReview) {
+        return DB::transaction(function () use ($cart, $payments, $customerId, $stockLocationId, $branchId, $createdBy, $notes, $creditDetails, $idempotencyKey, $useApprovedSnapshotPrices, $additionalCharges, $discountDetails, $dateDetails, $sourceQuotationId, $quotationReview, $sourceOrderId, $orderReview, $posCheckout) {
             if ($cart === []) {
                 throw ValidationException::withMessages(['cart' => __('application.cart_is_required_126fe8e3')]);
             }
@@ -561,11 +561,33 @@ class InventoryService
                 $vatEnabled = (bool) $posQuotes->settings($cashier->company_id)->tax_enabled;
             }
 
+            $order = null;
+            if ($sourceOrderId !== null) {
+                abort_if($sourceQuotationId !== null || $useApprovedSnapshotPrices, 403);
+                $orderCashier = User::withoutGlobalScopes()->findOrFail($createdBy);
+                abort_unless($orderCashier->can('sales.create') && $orderCashier->canAccessBranch($branchId), 403);
+                $orders = app(SalesOrderService::class);
+                $order = $orders->find($orderCashier, $sourceOrderId, 'sales_orders.convert', lock: true);
+                abort_unless((int) $order->branch_id === $branchId, 403);
+                if ($order->status === 'completed' && filled($idempotencyKey)) {
+                    $prior = $order->sale()->where('idempotency_key', $idempotencyKey)->where('created_by', $createdBy)->first();
+                    if ($prior) {
+                        return $prior;
+                    }
+                }
+                $orders->ensureOpen($order);
+                $orders->ensureOriginalLocations($orders->lines($order), $cart);
+            }
+
             $preferredLocation = StockLocation::query()->whereKey($stockLocationId)->lockForUpdate()->firstOrFail();
             $companyId = (int) $preferredLocation->company_id;
             $cashier = User::withoutGlobalScope(CompanyScope::class)->where('company_id', $companyId)->findOrFail($createdBy);
             abort_unless($cashier->can('sales.create') && $cashier->canAccessBranch($branchId), 403);
-            abort_if($quotation && (int) $quotation->company_id !== $companyId, 403);
+            abort_if(($quotation && (int) $quotation->company_id !== $companyId) || ($order && (int) $order->company_id !== $companyId), 403);
+            $companySettings = Setting::withoutGlobalScopes()->where('company_id', $companyId)->first();
+            if ($posCheckout || $order) {
+                $vatEnabled = (bool) $companySettings?->tax_enabled;
+            }
 
             $discountMode = $discountDetails === [] ? 'legacy' : (string) ($discountDetails['mode'] ?? 'none');
             if (! in_array($discountMode, ['legacy', 'none', 'item', 'order'], true)) {
@@ -590,11 +612,13 @@ class InventoryService
             if (filled($idempotencyKey)) {
                 $existingSale = Sale::withoutGlobalScope(CompanyScope::class)
                     ->where('company_id', $companyId)
-                    ->where('idempotency_key', $idempotencyKey)
-                    ->first();
+                    ->where('idempotency_key', $idempotencyKey)->where('branch_id', $branchId)->where('created_by', $createdBy)
+                    ->lockForUpdate()->first();
 
                 if ($existingSale) {
                     abort_unless($sourceQuotationId === ($existingSale->source_quotation_id === null ? null : (int) $existingSale->source_quotation_id), 409);
+
+                    abort_unless($sourceOrderId === ($existingSale->source_order_id === null ? null : (int) $existingSale->source_order_id), 409);
 
                     return $existingSale;
                 }
@@ -626,23 +650,36 @@ class InventoryService
             }
 
             foreach ($payments as $payment) {
-                $amount = $payment['amount'] ?? null;
-                if (! is_numeric($amount) || ! is_finite((float) $amount) || (float) $amount < 0) {
+                $amount = is_array($payment) ? ($payment['amount'] ?? null) : null;
+                if (! is_numeric($amount) || ! is_finite((float) $amount)) {
                     throw ValidationException::withMessages(['payments' => __('payments.positive_amount')]);
                 }
-                if (($payment['payment_method'] ?? null) !== 'credit' && (float) $amount > 0) {
-                    PaymentMethodService::resolve($payment['payment_method'] ?? null, $companyId, $branchId);
-                }
             }
-
-            $containsCredit = collect($payments)->contains(fn ($payment) => ($payment['payment_method'] ?? null) === 'credit');
-            abort_if($containsCredit && ! $cashier->can('create credit sales'), 403);
+            $payments = validator(['payments' => $payments], [
+                'payments' => ['present', 'array', 'max:25'],
+                'payments.*.payment_method' => ['required', 'string', 'max:100'],
+                'payments.*.amount' => ['bail', 'required', 'numeric', 'decimal:0,2', 'min:0', 'max:9999999999999.99'],
+                'payments.*.reference_number' => ['nullable', 'string', 'max:255'],
+            ])->validate()['payments'];
+            $containsCredit = collect($payments)->contains(fn ($payment) => $payment['payment_method'] === 'credit');
+            if ($containsCredit && ! $cashier->can('create credit sales')) {
+                throw ValidationException::withMessages(['payments' => __('sales_orders.credit_forbidden')]);
+            }
+            $requireRegisteredCredit = $posCheckout || $order;
+            $customer = $customerId
+                ? Customer::withoutGlobalScopes()->where('company_id', $companyId)->where('status', 'active')
+                    ->where(fn ($query) => $query->where('branch_id', $branchId)->when(! $requireRegisteredCredit, fn ($legacy) => $legacy->orWhereNull('branch_id')))
+                    ->whereKey($customerId)->lockForUpdate()->first()
+                : null;
+            if ($customerId && ! $customer) {
+                throw ValidationException::withMessages(['customer_id' => __('sales_orders.customer_required')]);
+            }
 
             $creditCustomerUnassigned = false;
 
-            if ($containsCredit && ! $customerId) {
+            if ($containsCredit && ! $customerId && ! $requireRegisteredCredit) {
                 abort_unless($cashier->can('create unassigned credit sales'), 403);
-                if (! (bool) (InventorySettings::current()->allow_credit_sale_without_customer ?? true)) {
+                if (! (bool) ($companySettings?->allow_credit_sale_without_customer ?? true)) {
                     throw ValidationException::withMessages(['customer_id' => UiText::translate('Select a customer or create a customer before completing this credit sale.')]);
                 }
 
@@ -803,13 +840,16 @@ class InventoryService
                     $discountPerUnit = $quantity > 0 ? round($itemDiscount / $quantity, 2) : 0;
                 }
                 $itemTax = $quantity * $taxPerUnit;
+                if ($posCheckout || $order) {
+                    $rawLineTax = $itemTax;
+                    $itemTax = round(round($tax + $rawLineTax, 2) - round($tax, 2), 2);
+                }
                 $netTotal = $gross - $itemDiscount;
                 $netUnitPrice = $quantity > 0 ? round($netTotal / $quantity, 2) : 0;
 
-                StockMovement::query()->where('company_id', $companyId)->where('branch_id', $branchId)
+                $available = (float) StockMovement::query()->where('company_id', $companyId)->where('branch_id', $branchId)
                     ->where('product_id', $product->id)->where('stock_location_id', $location->id)
-                    ->lockForUpdate()->get();
-                $available = $this->getProductStock($product->id, $location->id, $branchId);
+                    ->selectSignedQuantity()->lockForUpdate()->toBase()->first()->signed_quantity;
                 $stockKey = $product->id.':'.$location->id;
                 $requestedByLocation[$stockKey] = ($requestedByLocation[$stockKey] ?? 0) + $baseQuantity;
 
@@ -822,7 +862,7 @@ class InventoryService
                 $lineTotal = $netTotal + $itemTax;
                 $subtotal += $gross;
                 $discount += $itemDiscount;
-                $tax += $itemTax;
+                $tax += $rawLineTax ?? $itemTax;
 
                 $preparedItems[] = [
                     'product' => $product,
@@ -874,14 +914,20 @@ class InventoryService
                 unset($preparedItem);
             }
 
-            if ($quotation) {
+            if ($quotation || $order) {
                 $lines = array_map(fn ($item) => PosQuotationService::reviewLine(
                     $item['product']->id, $item['location']->id, $item['selling_unit_id'], $item['product_unit_conversion_id'],
                     $item['sale_type'], $item['quantity'], $item['conversion_factor'], $item['base_quantity'], $item['unit_price'],
                 ), array_values($preparedItems));
                 $current = PosQuotationService::reviewToken($lines, $subtotal, $discount, $tax, $vatEnabled);
-                if (! hash_equals($current, $quotationReview ?? '')) {
+                if ($quotation && ! hash_equals($current, $quotationReview ?? '')) {
                     throw ValidationException::withMessages(['quotation' => __('pos_quotations.review_required')]);
+                }
+                if ($order && ! hash_equals(SalesOrderService::reviewToken(
+                    $lines, array_column($preparedItems, 'discount_amount'), array_column($preparedItems, 'tax_amount'),
+                    $subtotal, $discount, $tax, $vatEnabled,
+                ), $orderReview ?? '')) {
+                    throw ValidationException::withMessages(['order' => __('sales_orders.review_required')]);
                 }
             }
 
@@ -903,48 +949,45 @@ class InventoryService
                 ];
             });
             $additionalChargeTotal = (float) $preparedCharges->sum('amount');
-            $total = max(0, $subtotal - $discount + $tax + $additionalChargeTotal);
-            $paid = collect($payments)
-                ->reject(fn ($payment) => ($payment['payment_method'] ?? null) === 'credit')
-                ->sum(fn ($payment) => (float) ($payment['amount'] ?? 0));
-            $creditAmount = collect($payments)
-                ->where('payment_method', 'credit')
-                ->sum(fn ($payment) => (float) ($payment['amount'] ?? 0));
-            $paymentTotal = $paid + $creditAmount;
-
-            if ($paid < 0 || $creditAmount < 0) {
-                throw ValidationException::withMessages(['payments' => __('application.paid_amount_cannot_be_negative_08caf466')]);
+            $cents = static fn ($amount): int => (int) round((float) $amount * 100);
+            $totalCents = $cents(max(0, $subtotal - $discount + $tax + $additionalChargeTotal));
+            $paidCents = collect($payments)->reject(fn ($payment) => $payment['payment_method'] === 'credit')
+                ->sum(fn ($payment) => $cents($payment['amount']));
+            $total = $totalCents / 100;
+            $paid = $paidCents / 100;
+            $balance = max(0, $totalCents - $paidCents) / 100;
+            $explicitCredit = collect($payments)->where('payment_method', 'credit')->sum(fn ($payment) => $cents($payment['amount']));
+            if (! $posCheckout && ! $order && $explicitCredit > 0 && $explicitCredit !== $totalCents - $paidCents) {
+                throw ValidationException::withMessages(['payments' => __('sales_orders.legacy_credit_mismatch')]);
             }
 
-            if ($containsCredit) {
-                if ($creditAmount <= 0) {
-                    $creditAmount = max(0, $total - $paid);
-                }
-
-                if ($paid + $creditAmount < $total) {
-                    throw ValidationException::withMessages(['payments' => UiText::translate('Credit amount must cover the outstanding sale balance.')]);
-                }
-
-                if ($paid + $creditAmount > $total) {
-                    throw ValidationException::withMessages(['payments' => UiText::translate('Paid amount cannot exceed total for credit sales.')]);
+            if ($balance > 0 && ! $containsCredit) {
+                throw ValidationException::withMessages(['payments' => __('sales_orders.insufficient_payment')]);
+            }
+            if ($balance > 0 && $requireRegisteredCredit && (! $customer || $customer->is_system_customer)) {
+                throw ValidationException::withMessages(['customer_id' => __('sales_orders.customer_required')]);
+            }
+            if ($balance > 0 && $requireRegisteredCredit && $customer && (float) $customer->credit_limit > 0
+                && ($companySettings?->credit_limit_enforcement ?? 'block') === 'block') {
+                $exposure = (float) $customer->opening_balance + (float) Sale::withoutGlobalScopes()
+                    ->where('company_id', $companyId)->where('customer_id', $customer->id)
+                    ->where('status', 'completed')->where('balance_amount', '>', 0)->lockForUpdate()->sum('balance_amount');
+                if ($cents($exposure) + $cents($balance) > $cents($customer->credit_limit)) {
+                    throw ValidationException::withMessages(['customer_id' => __('application.customer_credit_limit_exceeded_41f3ba0a')]);
                 }
             }
 
             // Only cash tender may generate change. Electronic payments
             // must not exceed the amount due.
-            $nonCashPaid = 0.0;
-            $cashPaid = 0.0;
+            $nonCashPaid = 0;
+            $cashPaid = 0;
 
             foreach ($payments as $payment) {
                 if (($payment['payment_method'] ?? null) === 'credit') {
                     continue;
                 }
 
-                $amount = (float) ($payment['amount'] ?? 0);
-                if ($amount <= 0) {
-                    continue;
-                }
-
+                $amount = $cents($payment['amount']);
                 $method = PaymentMethodService::resolve(
                     $payment['payment_method'],
                     $companyId,
@@ -958,21 +1001,21 @@ class InventoryService
                 }
             }
 
-            if (round($nonCashPaid - $total, 2) > 0) {
+            if ($nonCashPaid > $totalCents) {
                 throw ValidationException::withMessages([
                     'payments' => __('payments.noncash_overpayment'),
                 ]);
             }
 
-            $change = max(0, round($paid - $total, 2));
+            $changeCents = max(0, $paidCents - $totalCents);
+            $change = $changeCents / 100;
 
-            if ($change > 0 && round($cashPaid - $change, 2) < 0) {
+            if ($changeCents > $cashPaid) {
                 throw ValidationException::withMessages([
                     'payments' => __('payments.cash_change_only'),
                 ]);
             }
 
-            $balance = max(0, $total - $paid);
             $paymentStatus = $balance <= 0 ? 'paid' : ($paid > 0 ? 'partial' : 'unpaid');
             $saleType = collect($preparedItems)->contains(fn (array $item) => $item['sale_type'] === 'wholesale') ? 'wholesale' : 'retail';
 
@@ -987,11 +1030,14 @@ class InventoryService
                 'temporary_customer_phone' => $creditCustomerUnassigned ? ($creditDetails['temporary_customer_phone'] ?? null) : null,
                 'project_name' => $creditCustomerUnassigned ? ($creditDetails['project_name'] ?? null) : null,
                 'vehicle_number' => $creditCustomerUnassigned ? ($creditDetails['vehicle_number'] ?? null) : null,
-                'expected_payment_date' => $creditCustomerUnassigned ? ($creditDetails['expected_payment_date'] ?? null) : null,
+                'expected_payment_date' => $balance > 0 ? validator($creditDetails, [
+                    'expected_payment_date' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:'.$saleDate],
+                ])->validate()['expected_payment_date'] ?? null : null,
                 'credit_notes' => $creditCustomerUnassigned ? ($creditDetails['credit_notes'] ?? null) : null,
-                'sale_number' => $this->generateSaleNumber(),
+                'sale_number' => $this->generateSaleNumber($companyId),
                 'idempotency_key' => $idempotencyKey,
                 'source_quotation_id' => $sourceQuotationId,
+                'source_order_id' => $sourceOrderId,
                 'sale_date' => $saleDate,
                 'sale_type' => $saleType,
                 'discount_mode' => $discountMode === 'legacy' ? null : $discountMode,
@@ -1118,8 +1164,12 @@ class InventoryService
                 app(B2bAuditService::class)->record($quotation, 'quotation', 'converted_in_pos', $cashier, metadata: ['sale_id' => $sale->id]);
             }
 
+            if ($order) {
+                $order->update(['status' => 'completed']);
+            }
+
             return $sale->refresh();
-        });
+        }, attempts: 3);
     }
 
     public function cancelSale(int $saleId, int $cancelledBy): Sale

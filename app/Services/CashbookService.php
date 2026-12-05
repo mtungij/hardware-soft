@@ -15,14 +15,16 @@ class CashbookService
     public function totals(int $branchId, string $date): array
     {
         $cashSales = SalePayment::query()->whereNull('customer_payment_id')
-            ->where('payment_method', 'cash')
+            ->where(fn ($cash) => $cash->where('payment_method_type_snapshot', 'cash')
+                ->orWhere(fn ($legacy) => $legacy->whereNull('payment_method_type_snapshot')->where('payment_method', 'cash')))
             ->whereDate('payment_date', $date)
             ->whereHas('sale', fn ($query) => $query->where('branch_id', $branchId)->where('status', 'completed'))
             ->sum('amount');
 
         $customerPayments = CustomerPayment::query()
             ->where('branch_id', $branchId)
-            ->where('payment_method', 'cash')
+            ->where(fn ($cash) => $cash->where('payment_method_type_snapshot', 'cash')
+                ->orWhere(fn ($legacy) => $legacy->whereNull('payment_method_type_snapshot')->where('payment_method', 'cash')))
             ->whereDate('payment_date', $date)
             ->sum('amount');
 

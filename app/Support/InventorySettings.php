@@ -3,6 +3,7 @@
 namespace App\Support;
 
 use App\Models\Branch;
+use App\Models\Scopes\CompanyScope;
 use App\Models\Setting;
 use App\Models\StockLocation;
 use App\Models\StockMovement;
@@ -12,6 +13,10 @@ use Illuminate\Support\Collection;
 
 class InventorySettings
 {
+    public const RECEIPT_WIDTHS = ['58', '80'];
+
+    public const RECEIPT_PAPER_SIZES = ['58', '80', 'a4'];
+
     public static function current(): Setting
     {
         $user = auth()->user();
@@ -23,6 +28,22 @@ class InventorySettings
         }
 
         return Setting::query()->firstOrFail();
+    }
+
+    public static function forCompany(int $companyId): ?Setting
+    {
+        return Setting::withoutGlobalScope(CompanyScope::class)->where('company_id', $companyId)->first();
+    }
+
+    public static function receiptPaperSize(?Setting $settings, mixed $override = null): string
+    {
+        if (in_array($override, self::RECEIPT_PAPER_SIZES, true)) {
+            return $override;
+        }
+
+        $width = $settings?->default_receipt_width;
+
+        return in_array($width, self::RECEIPT_WIDTHS, true) ? $width : (new Setting)->default_receipt_width;
     }
 
     public static function warehouseEnabled(): bool

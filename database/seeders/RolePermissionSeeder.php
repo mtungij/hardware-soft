@@ -143,6 +143,11 @@ class RolePermissionSeeder extends Seeder
             Permission::query()->firstOrCreate(['name' => $permissionName, 'guard_name' => $this->guard]);
         }
 
+        $orderPermissions = ['sales_orders.view', 'sales_orders.create', 'sales_orders.print', 'sales_orders.convert', 'sales_orders.cancel'];
+        foreach ($orderPermissions as $permissionName) {
+            Permission::query()->firstOrCreate(['name' => $permissionName, 'guard_name' => $this->guard]);
+        }
+
         $b2bPermissions = [
             'sales.backdate',
             'customer_requests.view', 'customer_requests.review', 'customer_requests.create_quotation', 'customer_requests.convert_to_sale',
@@ -363,6 +368,15 @@ class RolePermissionSeeder extends Seeder
         $this->newTemplateRole('Admin')?->givePermissionTo($smsPermissions);
         $this->newTemplateRole('Manager')?->revokePermissionTo(['sms.settings.view', 'sms.settings.manage', 'sms.test']);
         $this->newTemplateRole('Cashier')?->givePermissionTo('sms.send');
+
+        $this->newTemplateRole('Cashier')?->givePermissionTo(['sales_orders.view', 'sales_orders.create', 'sales_orders.print', 'sales_orders.convert']);
+        $this->newTemplateRole('Store Keeper')?->givePermissionTo('sales_orders.view');
+        $this->newTemplateRole('Accountant')?->givePermissionTo('sales_orders.view');
+        if ($manager = $this->newTemplateRole('Manager')) {
+            if (! $manager->hasPermissionTo('sales.cancel')) {
+                $manager->revokePermissionTo('sales_orders.cancel');
+            }
+        }
 
         // Existing templates and company roles are never modified, including empty roles.
 

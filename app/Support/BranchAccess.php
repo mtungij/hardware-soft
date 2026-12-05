@@ -15,7 +15,7 @@ final class BranchAccess
     // Explicit schema ownership; authentication and company-wide master data are excluded.
     public const DIRECT = [
         'Category', 'Customer', 'Product', 'Supplier', 'Sale', 'Purchase', 'Expense',
-        'StockLocation', 'StockMovement', 'StockTransfer', 'StockAdjustment',
+        'StockLocation', 'SalesOrder', 'StockMovement', 'StockTransfer', 'StockAdjustment',
         'GoodsReceivingNote', 'GoodsReceivingNoteItem', 'Quotation', 'OpeningStock', 'InternalSale',
         'CustomerPayment', 'CustomerPaymentAllocation', 'SupplierPayment', 'CashbookSession',
         'CustomerReceipt', 'CustomerDeposit', 'CustomerPurchaseRequest', 'CustomerMaterialAccount',

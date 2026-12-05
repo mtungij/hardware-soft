@@ -13,7 +13,7 @@ use function Livewire\Volt\state;
 layout('layouts.app');
 
 state(['sale' => null])->locked();
-state(['payment_submission_key' => null])->locked();
+state(['payment_submission_key' => null, 'repayment_receipt_id' => null])->locked();
 state([
     'payment_method' => \App\Services\PaymentMethodService::defaultValue(),
     'amount' => '',
@@ -33,9 +33,30 @@ $receivePayment = function () {
     AuthorizationScope::authorizeSale(auth()->user(), $this->sale);
     $this->validate([
         'payment_method' => ['required', new \App\Rules\AvailablePaymentMethod(false, $this->sale->branch_id)],
-        'amount' => ['required', 'numeric', 'gt:0'],
+        'amount' => ['required', 'numeric', 'decimal:0,2', 'gt:0'],
         'reference_number' => ['nullable', 'string', 'max:255'],
     ]);
+
+    if ($this->sale->customer_id) {
+        $receipt = app(\App\Services\AccountingService::class)->receiveCustomerPayment(
+            Customer::query()->findOrFail($this->sale->customer_id),
+            [
+                'sale_id' => $this->sale->id, 'branch_id' => $this->sale->branch_id,
+                'amount' => $this->amount, 'payment_method' => $this->payment_method,
+                'reference_number' => $this->reference_number ?: null, 'payment_date' => today()->toDateString(),
+                'payment_submission_key' => $this->payment_submission_key,
+            ],
+            auth()->id(),
+        );
+        $this->repayment_receipt_id = $receipt->id;
+        $this->sale = $this->sale->refresh()->load(['customer', 'payments']);
+        $this->amount = (string) $this->sale->balance_amount;
+        $this->reference_number = '';
+        $this->payment_submission_key = (string) str()->uuid();
+        session()->flash('success', __('application.payment_received_successfully_e4e05f98'));
+
+        return;
+    }
 
     DB::transaction(function () {
         $sale = Sale::query()->whereKey($this->sale->id)->lockForUpdate()->firstOrFail();
@@ -98,6 +119,11 @@ $receivePayment = function () {
 
 <div>
     <x-page-header title="{{ __('application.receive_sale_payment_66e27a07') }}" :description="$sale->sale_number" :breadcrumbs="['Dashboard' => route('dashboard'), 'Sales' => route('sales.index'), $sale->sale_number => route('sales.show', $sale), 'Payment' => null]" />
+
+    @if($repayment_receipt_id)
+        <a class="mb-4 inline-flex rounded-lg border px-3 py-2 text-sm font-bold"
+            href="{{ route('customer-payments.receipt', $repayment_receipt_id) }}">{{ __('sales_orders.payment_receipt') }}</a>
+    @endif
 
     <div class="grid gap-6 lg:grid-cols-[1fr_420px]">
         <x-card title="{{ __('application.payment_history_cfeba031') }}">

@@ -45,7 +45,7 @@ class PosQuotationService
             ->whereNotNull('stock_location_id')->whereNotIn('stock_location_id', $locations->select('id')));
     }
 
-    private function permittedLocations(User $user): Builder
+    public function permittedLocations(User $user): Builder
     {
         $locations = StockLocation::withoutGlobalScopes()->where('company_id', $user->company_id);
         $assignments = $user->stockLocations()->withoutGlobalScopes()->wherePivot('company_id', $user->company_id);
@@ -79,15 +79,21 @@ class PosQuotationService
             ->when($lock, fn ($query) => $query->lockForUpdate())->findOrFail($id);
     }
 
-    public function customer(User $user, int $branch, ?int $id): ?Customer
+    public function customer(User $user, int $branch, ?int $id, bool $required = true): ?Customer
     {
-        return $id ? Customer::withoutGlobalScopes()->where('company_id', $user->company_id)
+        if (! $id) {
+            return null;
+        }
+
+        $customers = Customer::withoutGlobalScopes()->where('company_id', $user->company_id)
             ->where('branch_id', $branch)->where('status', 'active')
             ->where(fn ($query) => $query->whereNull('is_system_customer')->orWhere('is_system_customer', false))
-            ->findOrFail($id) : null;
+            ->whereKey($id);
+
+        return $required ? $customers->firstOrFail() : $customers->first();
     }
 
-    public function prepare(User $user, int $branch, array $cart, string $saleType, array $discount, ?int $fallback = null): array
+    public function prepare(User $user, int $branch, array $cart, string $saleType, array $discount, ?int $fallback = null, bool $requireSelectedLocation = false): array
     {
         abort_unless($user->can('sales.create') && $user->canAccessBranch($branch), 403);
         $cart = array_values($cart);
@@ -95,7 +101,7 @@ class PosQuotationService
             'cart' => ['required', 'array', 'max:'.self::MAX_LINES],
             'cart.*' => ['required', 'array'],
             'cart.*.product_id' => ['required', 'integer'],
-            'cart.*.stock_location_id' => ['nullable', 'integer'],
+            'cart.*.stock_location_id' => $requireSelectedLocation ? ['required', 'integer', 'min:1'] : ['nullable', 'integer'],
             'cart.*.unit_selection' => ['nullable', 'string', 'max:20'],
             'cart.*.quantity' => ['required', 'numeric', 'gt:0', 'max:99999999999', 'decimal:0,4'],
             'saleType' => ['required', 'in:retail,wholesale'],
@@ -166,6 +172,7 @@ class PosQuotationService
             $lineTax = $quantity * $taxPerUnit;
             $subtotal += $gross;
             $roundedLineTax = round(round($tax + $lineTax, 2) - round($tax, 2), 2);
+            $locationName = InventorySettings::stockLocationLabel($location);
             $tax += $lineTax;
             $lineDiscounts += $discountAmount;
             $grossTotals[$index] = $gross;
@@ -175,7 +182,7 @@ class PosQuotationService
             $lines[] = [
                 'company_id' => $user->company_id, 'product_id' => $product->id,
                 'product_name_snapshot' => $product->displayNameWithSize(), 'sku_snapshot' => $product->sku,
-                'stock_location_id' => $location->id,
+                'stock_location_id' => $location->id, 'stock_location_name_snapshot' => $locationName,
                 'base_unit_id' => $product->unit_id, 'transaction_unit_id' => $unit->id,
                 'product_unit_conversion_id' => $conversion?->id, 'base_unit_name_snapshot' => $product->unit->name,
                 'transaction_unit_name_snapshot' => $unit->name, 'transaction_quantity' => $quantity,
@@ -188,7 +195,7 @@ class PosQuotationService
 
             $rows[] = [
                 'product_id' => $product->id, 'name' => $product->displayName(), 'size' => $product->sizeLabel(), 'sku' => $product->sku,
-                'quantity' => (string) $quantity, 'sale_type' => $saleType, 'stock_location_id' => $location->id, 'stock_location_name' => $location->name,
+                'quantity' => (string) $quantity, 'sale_type' => $saleType, 'stock_location_id' => $location->id, 'stock_location_name' => $locationName,
                 'unit_selection' => $selection, 'product_unit_conversion_id' => $conversion?->id, 'selling_unit_id' => $unit->id,
                 'selling_unit' => $unit->short_name, 'base_unit' => $product->unit->short_name, 'conversion_factor' => (string) $factor,
                 'uses_direct_conversion' => $base || $conversion !== null, 'unit_price' => (string) $price, 'tax_amount' => (string) $taxPerUnit,

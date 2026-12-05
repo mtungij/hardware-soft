@@ -222,10 +222,17 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Volt::route('opening-stock/create', 'opening-stock.create')->middleware(['warehouse.enabled', 'can:opening_stock.create'])->name('opening-stock.create');
     Volt::route('opening-stock/{openingStock}', 'opening-stock.show')->middleware(['warehouse.enabled', 'can:opening_stock.view'])->name('opening-stock.show');
     Volt::route('pos', 'pos.index')->middleware('can:sales.create')->name('pos.index');
+    Route::get('sales-orders', [\App\Http\Controllers\SalesOrderController::class, 'index'])->name('sales-orders.index');
+    Route::get('sales-orders/{order}', [\App\Http\Controllers\SalesOrderController::class, 'show'])->whereNumber('order')->name('sales-orders.show');
+    Route::get('sales-orders/{order}/print', [\App\Http\Controllers\SalesOrderController::class, 'print'])->whereNumber('order')->name('sales-orders.print');
+    Route::post('sales-orders/{order}/cancel', [\App\Http\Controllers\SalesOrderController::class, 'cancel'])->whereNumber('order')->name('sales-orders.cancel');
+    Route::delete('sales-orders/{order}', [\App\Http\Controllers\SalesOrderController::class, 'destroy'])->whereNumber('order')->name('sales-orders.destroy');
     Volt::route('sales', 'sales.index')->middleware('can:sales.view')->name('sales.index');
     Volt::route('sales/{sale}', 'sales.show')->middleware('can:sales.view')->name('sales.show');
     Volt::route('sales/{sale}/receipt', 'sales.receipt')->middleware('can:sales.view')->name('sales.receipt');
     Route::get('sales/{sale}/receipt/complete', CompletePosReceiptController::class)->middleware('can:sales.view')->name('sales.receipt.complete');
+    Route::get('customer-payments/{payment}/receipt', \App\Http\Controllers\CustomerPaymentReceiptController::class)
+        ->whereNumber('payment')->name('customer-payments.receipt');
     Volt::route('sales/{sale}/payments', 'sales.payments')->middleware('can:sales.view')->name('sales.payments');
     Volt::route('sales/{sale}/cancel', 'sales.cancel')->middleware('can:sales.cancel')->name('sales.cancel');
     Volt::route('customer-requests', 'customer-requests.index')->middleware('can:customer_requests.view')->name('customer-requests.index');

@@ -11,6 +11,7 @@ use App\Models\Sale;
 use App\Models\Supplier;
 use App\Models\SupplierPayment;
 use App\Models\User;
+use App\Support\AuthorizationScope;
 use App\Support\BranchAccess;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -65,20 +66,32 @@ class AccountingService
             $customer = Customer::query()->whereKey($customer->id)->lockForUpdate()->firstOrFail();
             $actor = User::withoutGlobalScopes()->findOrFail($receivedBy);
             abort_unless((int) $actor->company_id === (int) $customer->company_id && BranchAccess::canAccessBranch($actor, (int) $data['branch_id']), 403);
+            abort_unless($customer->branch_id === null || (int) $customer->branch_id === (int) $data['branch_id'], 403);
+            $saleId = $data['sale_id'] ?? null;
+            if ($saleId) {
+                $sale = Sale::query()->where('company_id', $customer->company_id)->where('customer_id', $customer->id)
+                    ->where('branch_id', $data['branch_id'])->whereKey($saleId)->lockForUpdate()->firstOrFail();
+                AuthorizationScope::authorizeSale($actor, $sale);
+                abort_unless($actor->can('sales.edit') || $actor->can('receive sale payments'), 403);
+            }
             if (! empty($data['payment_submission_key'])) {
-                $existing = CustomerPayment::query()->where('company_id', $customer->company_id)->where('payment_submission_key', $data['payment_submission_key'])->lockForUpdate()->first();
+                $existing = CustomerPayment::query()->where('company_id', $customer->company_id)
+                    ->where('payment_submission_key', $data['payment_submission_key'])->lockForUpdate()->first();
                 if ($existing) {
-                    abort_unless((int) $existing->customer_id === (int) $customer->id, 403);
+                    abort_unless((int) $existing->customer_id === (int) $customer->id
+                        && (! $saleId || $existing->allocations()->where('sale_id', $saleId)->exists()), 403);
 
                     return $existing;
                 }
             }
-            $amount = (float) $data['amount'];
-            if (! is_finite($amount) || $amount <= 0) {
+            if (! is_numeric($data['amount'] ?? null) || ! is_finite((float) $data['amount'])) {
                 throw ValidationException::withMessages(['amount' => __('payments.positive_amount')]);
             }
-            $sales = Sale::query()->where('company_id', $customer->company_id)->where('customer_id', $customer->id)->where('status', 'completed')->where('balance_amount', '>', 0)->oldest('sale_date')->lockForUpdate()->get();
-            $balance = (float) $customer->opening_balance + (float) $sales->sum('balance_amount');
+            $amount = (float) validator($data, ['amount' => ['bail', 'required', 'numeric', 'decimal:0,2', 'gt:0', 'max:9999999999999.99']])->validate()['amount'];
+            $sales = Sale::query()->where('company_id', $customer->company_id)->where('customer_id', $customer->id)
+                ->where('status', 'completed')->where('balance_amount', '>', 0)
+                ->when($saleId, fn ($query) => $query->whereKey($saleId));
+            $balance = round(($saleId ? 0 : (float) $customer->opening_balance) + (float) (clone $sales)->lockForUpdate()->sum('balance_amount'), 2);
 
             if ($amount > $balance) {
                 throw ValidationException::withMessages(['amount' => __('application.customer_payment_cannot_exceed_outstanding_balance_3910d37e')]);
@@ -109,42 +122,48 @@ class AccountingService
             $customer->decrement('balance_amount', min($amount, (float) $customer->balance_amount));
 
             $remaining = $amount;
-            foreach ($sales as $sale) {
-                if ($remaining <= 0) {
+            while ($remaining > 0) {
+                $batch = (clone $sales)->oldest('sale_date')->orderBy('id')->limit(100)->lockForUpdate()->get();
+                if ($batch->isEmpty()) {
                     break;
                 }
+                foreach ($batch as $sale) {
+                    if ($remaining <= 0) {
+                        break;
+                    }
 
-                $applied = min($remaining, (float) $sale->balance_amount);
-                $newPaid = (float) $sale->paid_amount + $applied;
-                $newBalance = max(0, (float) $sale->balance_amount - $applied);
+                    $applied = min($remaining, (float) $sale->balance_amount);
+                    $newPaid = round((float) $sale->paid_amount + $applied, 2);
+                    $newBalance = max(0, round((float) $sale->balance_amount - $applied, 2));
 
-                $allocatedPayment = $sale->payments()->make([
-                    'customer_payment_id' => $payment->id,
-                    'payment_method' => $data['payment_method'],
-                    'amount' => $applied,
-                    'reference_number' => $data['reference_number'] ?? null,
-                    'received_by' => $receivedBy,
-                    'payment_date' => $data['payment_date'],
-                ]);
+                    $allocatedPayment = $sale->payments()->make([
+                        'customer_payment_id' => $payment->id,
+                        'payment_method' => $data['payment_method'],
+                        'amount' => $applied,
+                        'reference_number' => $data['reference_number'] ?? null,
+                        'received_by' => $receivedBy,
+                        'payment_date' => $data['payment_date'],
+                    ]);
 
-                $allocatedPayment->inheritPaymentMethod($payment)->save();
+                    $allocatedPayment->inheritPaymentMethod($payment)->save();
 
-                CustomerPaymentAllocation::create([
-                    'company_id' => $customer->company_id,
-                    'branch_id' => $data['branch_id'],
-                    'customer_payment_id' => $payment->id,
-                    'sale_id' => $sale->id,
-                    'allocated_amount' => $applied,
-                    'created_by' => $receivedBy,
-                ]);
+                    CustomerPaymentAllocation::create([
+                        'company_id' => $customer->company_id,
+                        'branch_id' => $data['branch_id'],
+                        'customer_payment_id' => $payment->id,
+                        'sale_id' => $sale->id,
+                        'allocated_amount' => $applied,
+                        'created_by' => $receivedBy,
+                    ]);
 
-                $sale->update([
-                    'paid_amount' => min($newPaid, (float) $sale->total_amount),
-                    'balance_amount' => $newBalance,
-                    'payment_status' => $newBalance <= 0 ? 'paid' : 'partial',
-                ]);
+                    $sale->update([
+                        'paid_amount' => min($newPaid, (float) $sale->total_amount),
+                        'balance_amount' => $newBalance,
+                        'payment_status' => $newBalance <= 0 ? 'paid' : 'partial',
+                    ]);
 
-                $remaining -= $applied;
+                    $remaining = round($remaining - $applied, 2);
+                }
             }
 
             return $payment;

@@ -59,7 +59,7 @@ class B2bDocumentPdfService
 
     public function invoice(SalesInvoice $invoice): string
     {
-        $invoice->loadMissing(['company', 'customer', 'quotation', 'sale.branch', 'sale.createdBy', 'sale.payments', 'sale.items.product', 'sale.additionalCharges']);
+        $invoice->loadMissing(['company', 'customer', 'quotation', 'sale.branch', 'sale.createdBy', 'sale.checkoutPayments', 'sale.sourceOrder', 'sale.items.product', 'sale.additionalCharges']);
         $paymentMethods = CompanyPaymentMethod::withoutGlobalScope(CompanyScope::class)
             ->where('company_id', $invoice->company_id)
             ->forDocument('invoice', $invoice->sale?->branch_id)

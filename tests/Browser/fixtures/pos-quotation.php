@@ -103,6 +103,11 @@ if (getenv('QUOTE_BROWSER_MULTI_LOCATION') === '1') {
         'allow_sales_from_store' => false, 'allow_direct_stock_in' => false, 'tax_enabled' => false]);
 }
 
+if (getenv('ORDER_BROWSER') === '1') {
+    $product->update(['selling_price' => 25000, 'buying_price' => 1000, 'taxable' => false]);
+    Setting::where('company_id', $staff->company_id)->update(['tax_enabled' => false]);
+}
+
 if (getenv('QUOTE_BROWSER_LARGE') === '1') {
     $products = Product::where('company_id', $staff->company_id)->where('branch_id', $branch)
         ->whereNotIn('id', array_filter([$product->id, $warehouseProduct?->id]))->limit(20)->pluck('id')->all();
@@ -111,7 +116,7 @@ if (getenv('QUOTE_BROWSER_LARGE') === '1') {
         for ($line = 0; $line < 500; $line++) {
             $entries[] = [
                 'company_id' => $staff->company_id, 'branch_id' => $branch, 'stock_location_id' => $location->id,
-                'product_id' => $products[$line % count($products)], 'movement_type' => 'opening_stock', 'quantity' => 1,
+                'product_id' => getenv('ORDER_BROWSER') === '1' ? $product->id : $products[$line % count($products)], 'movement_type' => 'opening_stock', 'quantity' => 1,
                 'quantity_in' => 1, 'unit_cost' => 1000, 'created_by' => $staff->id,
                 'movement_date' => today()->subDays($chunk % 31)->toDateString(),
             ];

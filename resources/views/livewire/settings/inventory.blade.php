@@ -18,7 +18,7 @@ layout('layouts.app');
 
 state([
     'show_receipt_after_sale' => true,
-    'default_receipt_width' => '80',
+    'default_receipt_width' => '',
     'enable_warehouse' => true,
     'allow_direct_stock_in' => true,
     'allow_sales_from_store' => false,
@@ -116,7 +116,7 @@ $saveReceiptSettings = function () {
     abort_unless(auth()->user()?->company_id && auth()->user()->can('settings.manage'), 403);
     $validated = $this->validate([
         'show_receipt_after_sale' => ['required', 'boolean'],
-        'default_receipt_width' => ['required', 'string', Rule::in(['58', '80'])],
+        'default_receipt_width' => ['required', 'string', Rule::in(InventorySettings::RECEIPT_WIDTHS)],
     ]);
     DB::transaction(function () use ($validated) {
         $setting = Setting::query()->where('company_id', auth()->user()->company_id)
@@ -273,10 +273,10 @@ $saveReceiptSettings = function () {
             <fieldset>
                 <legend class="text-sm font-black">{{ __('settings.default_receipt_width') }}</legend>
                 <div class="mt-3 grid gap-3 sm:grid-cols-2">
-                    @foreach (['58' => 'receipt_width_58', '80' => 'receipt_width_80'] as $width => $label)
+                    @foreach (InventorySettings::RECEIPT_WIDTHS as $width)
                         <label class="flex cursor-pointer items-center gap-3 rounded-xl border p-4 {{ $default_receipt_width === (string) $width ? 'border-cyan-500 bg-cyan-50 dark:bg-cyan-500/10' : 'border-slate-200 dark:border-slate-800' }}">
                             <input type="radio" name="default_receipt_width" wire:model.live="default_receipt_width" value="{{ $width }}" class="h-4 w-4 border-slate-300 text-cyan-500 focus:ring-cyan-500">
-                            <span class="text-sm font-semibold">{{ __('settings.'.$label) }}</span>
+                            <span class="text-sm font-semibold">{{ __('settings.receipt_width_'.$width) }}</span>
                         </label>
                     @endforeach
                 </div>

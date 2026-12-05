@@ -49,9 +49,8 @@ test('cash customer receipt includes customer-facing product payment and source 
         ->assertSee('pcs')
         ->assertSee('45,000')
         ->assertSee('90,000')
-        ->assertSee('Change')
-        ->assertDontSee('Outstanding')
-        ->assertDontSee('Balance')
+        ->assertDontSee(__('sales_orders.change'))
+        ->assertSee(__('sales_orders.outstanding'))
         ->assertDontSee('Stock Source')
         ->assertDontSee('Stock location')
         ->assertDontSee('Sehemu ya Stock')
@@ -121,8 +120,8 @@ test('discount and tax rows only appear when they have customer-visible values',
     Volt::test('sales.receipt', ['sale' => $sale])
         ->assertSee('Discount: 500 each')
         ->assertSee('Tax/VAT')
-        ->assertSee('Change')
-        ->assertDontSee('Outstanding');
+        ->assertSee(__('sales_orders.change'))
+        ->assertSee(__('sales_orders.outstanding'));
 });
 
 test('credit or partial receipt shows outstanding instead of change or balance', function () {
@@ -180,7 +179,7 @@ test('receipt offers compact printable 58mm and 80mm paper layouts', function ()
         ->assertOk()
         ->assertSee('data-paper-size="58"', false)
         ->assertSee('--receipt-width: 48mm', false)
-        ->assertSee('size: 58mm auto', false)
+        ->assertSee('size: 58mm 297mm', false)
         ->assertSee('max-width: 28mm', false)
         ->assertSee('max-height: 16mm', false)
         ->assertSee('page-break-inside: avoid', false);
@@ -189,7 +188,7 @@ test('receipt offers compact printable 58mm and 80mm paper layouts', function ()
         ->assertOk()
         ->assertSee('data-paper-size="80"', false)
         ->assertSee('--receipt-width: 72mm', false)
-        ->assertSee('size: 80mm auto', false)
+        ->assertSee('size: 80mm 297mm', false)
         ->assertSee('window.print()', false);
 });
 

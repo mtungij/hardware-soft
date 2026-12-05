@@ -34,13 +34,10 @@ class FinancialReportService
         }
 
         $revenue = (float) (clone $salesQuery)->sum('total_amount');
-        $saleIds = (clone $salesQuery)->pluck('id');
         $cogs = (float) SaleItem::query()
-            ->whereIn('sale_id', $saleIds)
-            ->get()
-            ->sum(fn (SaleItem $item) => $item->base_unit_cost !== null
-                ? (float) $item->base_quantity * (float) $item->base_unit_cost
-                : (float) $item->quantity * (float) $item->unit_cost);
+            ->whereIn('sale_id', (clone $salesQuery)->select('sales.id')->toBase())
+            ->selectRaw('COALESCE(SUM(CASE WHEN base_unit_cost IS NOT NULL THEN base_quantity * base_unit_cost ELSE quantity * unit_cost END), 0) AS cost')
+            ->value('cost');
         $expenses = (float) Expense::query()
             ->when($user instanceof User, function ($query) use ($user) {
                 $query->where('company_id', $user->company_id);
