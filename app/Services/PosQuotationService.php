@@ -4,7 +4,6 @@ namespace App\Services;
 
 use App\Models\Customer;
 use App\Models\DocumentSequence;
-use App\Models\Product;
 use App\Models\Quotation;
 use App\Models\Setting;
 use App\Models\StockLocation;
@@ -12,6 +11,7 @@ use App\Models\User;
 use App\Support\BranchAccess;
 use App\Support\InventorySettings;
 use App\Support\NumberFormatter;
+use App\Support\PosCatalog;
 use App\Support\PosDiscount;
 use App\Support\QuotationTemplateRegistry;
 use App\Support\WhatsAppPhone;
@@ -85,10 +85,8 @@ class PosQuotationService
             return null;
         }
 
-        $customers = Customer::withoutGlobalScopes()->where('company_id', $user->company_id)
-            ->where('branch_id', $branch)->where('status', 'active')
-            ->where(fn ($query) => $query->whereNull('is_system_customer')->orWhere('is_system_customer', false))
-            ->whereKey($id);
+        abort_unless($user->canAccessBranch($branch), 403);
+        $customers = PosCatalog::customers($user, $branch)->whereKey($id);
 
         return $required ? $customers->firstOrFail() : $customers->first();
     }
@@ -109,9 +107,8 @@ class PosQuotationService
         ])->validate();
         abort_if($discount['mode'] !== 'none' && ! $user->can('sales.discount'), 403);
 
-        $products = BranchAccess::scopeAccessibleToUser(Product::query(), $user)
-            ->with(['unit', 'sellingUnit', 'measurementType', 'size', 'unitConversions.unit'])
-            ->whereIn('id', array_column($cart, 'product_id'))->get()->keyBy('id');
+        $products = PosCatalog::products($user)
+            ->whereKey(array_map('intval', array_column($cart, 'product_id')))->get()->keyBy('id');
         $locations = $this->locations($user, $branch);
         $vat = $this->settings($user->company_id)->tax_enabled;
         $defaultLocation = $fallback ?: $locations->keys()->first();
@@ -284,8 +281,7 @@ class PosQuotationService
             $result = $this->prepare($user, $quote->branch_id, $rawCart, $discount['sale_type'], $discount);
             $warnings[] = __('pos_quotations.discount_removed');
         }
-        if ($quote->customer_id && ! Customer::withoutGlobalScopes()->where('company_id', $user->company_id)
-            ->where('branch_id', $quote->branch_id)->where('status', 'active')->whereKey($quote->customer_id)->exists()) {
+        if ($quote->customer_id && ! $this->customer($user, $quote->branch_id, $quote->customer_id, required: false)) {
             $warnings[] = __('pos_quotations.customer_unavailable');
         }
 

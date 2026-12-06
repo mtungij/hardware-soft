@@ -1,6 +1,5 @@
 <?php
 
-use App\Models\Branch;
 use App\Models\Customer;
 use App\Models\Product;
 use App\Models\SalesOrder;
@@ -15,23 +14,28 @@ use App\Services\Sms\QuotationSmsDelivery;
 use App\Services\Sms\SmsGatewayService;
 use App\Services\Sms\SmsMessageFormatter;
 use App\Services\Sms\SmsPhoneNormalizer;
+use App\Support\BranchAccess;
 use App\Support\InventorySettings;
+use App\Support\PosCatalog;
 use App\Support\UiText;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Arr;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 
 use function Livewire\Volt\computed;
 use function Livewire\Volt\dehydrate;
+use function Livewire\Volt\hydrate;
 use function Livewire\Volt\layout;
 use function Livewire\Volt\mount;
 use function Livewire\Volt\state;
 use function Livewire\Volt\protect;
+use function Livewire\Volt\updating;
 
 layout('layouts.app');
 
 state([
-    'branch_id' => (\App\Support\BranchAccess::restricted() ? (string) auth()->user()->branch_id : ''),
+    'branch_id' => '',
     'stock_location_id' => '',
     'search' => '',
     'barcode' => '',
@@ -41,7 +45,7 @@ state([
     'order_discount_type' => 'fixed',
     'order_discount_value' => '0',
     'cart' => [],
-    'payments' => [['payment_method' => \App\Services\PaymentMethodService::defaultValue(null, \App\Support\InventorySettings::branchId()), 'amount' => '0', 'reference_number' => '']],
+    'payments' => [],
     'notes' => '',
     'sale_date' => '',
     'backdate_confirmed' => false,
@@ -66,6 +70,8 @@ state([
     'sale_success_message' => '',
 ]);
 
+state(['company_id' => null, 'draft_warning' => ''])->locked();
+
 state(['quote_name' => '', 'quote_phone' => '', 'quote_date' => '', 'quote_until' => '', 'quote_notes' => '', 'quote_format' => 'text']);
 state([
     'quote_key' => '', 'quote_preview' => [], 'quote_feedback' => '', 'quote_saved_id' => null,
@@ -89,7 +95,123 @@ $draftFields = protect(fn () => [
     'temporary_customer_name', 'temporary_customer_phone', 'expected_payment_date',
 ]);
 
-$draftKey = protect(fn () => 'pos-draft.'.auth()->user()->company_id.'.'.auth()->id());
+$draftKey = protect(fn () => 'pos-draft.'.$this->company_id.'.'.auth()->id());
+
+hydrate(function () {
+    $user = BranchAccess::staff();
+    abort_unless($user?->company_id && (int) $user->company_id === $this->company_id && $user->can('sales.create'), 403);
+});
+
+updating(['branch_id' => function ($value) {
+    $branch = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    abort_unless($branch && auth()->user()->canAccessBranch($branch), 403);
+}]);
+
+$products = protect(fn () => PosCatalog::products(auth()->user())->where('status', 'active'));
+
+$restorePosDraft = protect(function () {
+    $draft = session($this->draftKey(), []);
+    if ($draft === []) {
+        return;
+    }
+
+    $discard = function () {
+        session()->forget($this->draftKey());
+        $this->draft_warning = UiText::translate('The saved POS draft is no longer available.');
+    };
+    if (! is_array($draft) || ! is_array($draft['cart'] ?? null)) {
+        $discard();
+
+        return;
+    }
+
+    $branch = filter_var($draft['branch_id'] ?? null, FILTER_VALIDATE_INT);
+    if (! $branch || ! auth()->user()->canAccessBranch($branch)) {
+        $discard();
+
+        return;
+    }
+
+    $locations = InventorySettings::posSaleLocations(auth()->user(), $branch)->keyBy('id');
+    // Older drafts store empty selections as strings.
+    foreach (['customer_id', 'stock_location_id'] as $field) {
+        if (($draft[$field] ?? null) === '') {
+            $draft[$field] = null;
+        }
+    }
+    foreach ($draft['cart'] as &$line) {
+        if (is_array($line) && ($line['product_unit_conversion_id'] ?? null) === '') {
+            $line['product_unit_conversion_id'] = null;
+        }
+    }
+    unset($line);
+
+    $valid = validator($draft, [
+        'cart' => ['required', 'array'],
+        'cart.*' => ['required', 'array'],
+        'cart.*.product_id' => ['required', 'integer'],
+        'cart.*.stock_location_id' => ['required', 'integer'],
+        'cart.*.product_unit_conversion_id' => ['nullable', 'integer'],
+        'cart.*.name' => ['required', 'string'],
+        'cart.*.sku' => ['present', 'nullable', 'string'],
+        'cart.*.quantity' => ['required', 'numeric', 'gt:0'],
+        'cart.*.unit_price' => ['required', 'numeric'],
+        'cart.*.tax_amount' => ['required', 'numeric'],
+        'customer_id' => ['nullable', 'integer'],
+        'stock_location_id' => ['nullable', 'integer'],
+        'sale_type' => ['required', 'in:retail,wholesale'],
+        'payments' => ['present', 'array', 'max:24'],
+        'payments.*.payment_method' => ['required', 'string'],
+        'payments.*.amount' => ['required', 'numeric'],
+        'source_quote_id' => ['nullable', 'integer'],
+        'source_order_id' => ['nullable', 'integer'],
+    ]);
+    if ($valid->fails()
+        || (($draft['stock_location_id'] ?? null) && ! $locations->has((int) $draft['stock_location_id']))
+        || (($draft['customer_id'] ?? null) && ! PosCatalog::customers(auth()->user(), $branch)->whereKey((int) $draft['customer_id'])->exists())) {
+        $discard();
+
+        return;
+    }
+
+    $products = $this->products()->whereKey(array_map('intval', array_column($draft['cart'], 'product_id')))->get()->keyBy('id');
+    foreach ($draft['cart'] as $line) {
+        $product = $products->get((int) $line['product_id']);
+        $conversion = $product?->unitConversions->firstWhere('id', $line['product_unit_conversion_id'] ?? null);
+        if (! $product || ! $locations->has((int) $line['stock_location_id'])
+            || (filled($line['product_unit_conversion_id'] ?? null) && (! $conversion?->active || ! $conversion->can_sell || $conversion->unit?->status !== 'active'))) {
+            $discard();
+
+            return;
+        }
+    }
+
+    $user = auth()->user();
+    try {
+        if ($quoteId = ($draft['source_quote_id'] ?? null)) {
+            $service = app(PosQuotationService::class);
+            $quote = $service->find($user, (int) $quoteId, 'quotations.convert');
+            abort_unless((int) $quote->branch_id === $branch, 403);
+            $service->ensureOpen($quote);
+        }
+        if ($orderId = ($draft['source_order_id'] ?? null)) {
+            abort_if($quoteId, 403);
+            $service = app(SalesOrderService::class);
+            $order = $service->find($user, (int) $orderId, 'sales_orders.convert');
+            abort_unless((int) $order->branch_id === $branch, 403);
+            $service->ensureOpen($order);
+        }
+    } catch (ModelNotFoundException|ValidationException|HttpException) {
+        $discard();
+
+        return;
+    }
+
+    foreach (Arr::only($draft, $this->draftFields()) as $field => $value) {
+        $this->{$field} = $value;
+    }
+    unset($this->posSaleLocations);
+});
 
 $savePosDraft = protect(function () {
     if ($this->cart === []) {
@@ -112,10 +234,19 @@ dehydrate(function () {
 
 mount(function (?int $quotation = null) {
     $orderId = filter_var(request()->query('order'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
-    $this->sale_date = app(\App\Support\PosSaleDate::class)->today(auth()->user()->company_id);
-    $this->branch_id = (string) (auth()->user()->branch_id ?: Branch::where('company_id', auth()->user()->company_id)->where('code', 'MAIN')->value('id'));
-    $allowedLocations = InventorySettings::posSaleLocations(auth()->user(), (int) $this->branch_id, provisionDispensing: ! $orderId);
-    $setting = InventorySettings::current();
+    $user = BranchAccess::staff();
+    abort_unless($user?->company_id && $user->can('sales.create'), 403);
+    $this->company_id = (int) $user->company_id;
+    $this->sale_date = $this->companyToday();
+    $this->branch_id = (string) (InventorySettings::branchId() ?: '');
+    try {
+        $allowedLocations = InventorySettings::posSaleLocations($user, (int) $this->branch_id, provisionDispensing: ! $orderId);
+    } catch (ValidationException $exception) {
+        $this->addError('stock_location_id', $exception->validator->errors()->first());
+        $allowedLocations = collect();
+    }
+    $setting = InventorySettings::forCompany($this->company_id);
+    $this->payments = [['payment_method' => \App\Services\PaymentMethodService::defaultValue($this->company_id, (int) $this->branch_id), 'amount' => '0', 'reference_number' => '']];
 
     if ($allowedLocations->count() === 1 || ($setting->inventory_mode ?? 'multi_location') === 'single_location') {
         $this->stock_location_id = (string) ($allowedLocations->first()?->id ?? '');
@@ -126,9 +257,6 @@ mount(function (?int $quotation = null) {
 
     $quotationId = filter_var($quotation ?? request()->query('quotation'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
     if ($orderId) {
-        foreach (array_intersect_key(session($this->draftKey(), []), array_flip($this->draftFields())) as $field => $value) {
-            $this->{$field} = $value;
-        }
         $this->requestOrder($orderId);
 
         return;
@@ -136,9 +264,7 @@ mount(function (?int $quotation = null) {
     if ($quotationId) {
         $service = app(PosQuotationService::class);
         $service->find(auth()->user(), $quotationId, 'quotations.convert');
-        foreach (session($this->draftKey(), []) as $field => $value) {
-            $this->{$field} = $value;
-        }
+        $this->restorePosDraft();
         $this->pending_quote_id = $quotationId;
         if ($this->cart) {
             $this->dispatch('open-modal', 'replace-pos-cart');
@@ -179,6 +305,11 @@ $currentSaleLocation = function () {
 };
 
 $applyStockLocation = function ($locationId) {
+    if (filled($locationId) && ! $this->allowedSaleLocations()->contains('id', (int) $locationId)) {
+        $this->addError('stock_location_id', __('application.you_are_not_authorised_to_sell_from_this_location_255677d6'));
+
+        return;
+    }
     $this->stock_location_id = filled($locationId) ? (string) $locationId : '';
     $this->resetErrorBag(['stock_location_id', 'cart']);
 };
@@ -187,7 +318,7 @@ $requestStockLocationChange = function ($locationId) {
     $this->applyStockLocation($locationId);
 };
 
-$priceForProduct = function (Product $product, ?int $conversionId = null, ?int $locationId = null): string {
+$priceForProduct = protect(function (Product $product, ?int $conversionId = null, ?int $locationId = null): string {
     $location = $this->allowedSaleLocations()->firstWhere('id', $locationId ?: (int) $this->stock_location_id);
     $conversion = $conversionId
         ? app(ProductUnitConversionService::class)->resolveForSale($product, $conversionId)
@@ -197,17 +328,30 @@ $priceForProduct = function (Product $product, ?int $conversionId = null, ?int $
         : null;
 
     return $price === null ? '' : number_format((float) $price, 2, '.', '');
-};
+});
 
 $updatedSaleType = function () {
+    if (! in_array($this->sale_type, ['retail', 'wholesale'], true)) {
+        $this->sale_type = 'retail';
+        $this->addError('sale_type', __('validation.in', ['attribute' => 'sale type']));
+    }
+
     foreach ($this->cart as $index => $item) {
-        $product = Product::query()->find($item['product_id'] ?? null);
+        $product = $this->products()->find($item['product_id'] ?? null);
 
         if (! $product) {
+            $this->addError('cart', __('pos_quotations.product_unavailable', ['line' => $index + 1]));
+
             continue;
         }
 
-        $unitPrice = $this->priceForProduct($product, filled($item['product_unit_conversion_id'] ?? null) ? (int) $item['product_unit_conversion_id'] : null, (int) ($item['stock_location_id'] ?? 0));
+        try {
+            $unitPrice = $this->priceForProduct($product, filled($item['product_unit_conversion_id'] ?? null) ? (int) $item['product_unit_conversion_id'] : null, (int) ($item['stock_location_id'] ?? 0));
+        } catch (ValidationException $exception) {
+            $this->addError("cart.{$index}.product_unit_conversion_id", $exception->validator->errors()->first());
+
+            continue;
+        }
 
         if ($unitPrice === '') {
             $this->cart[$index]['unit_price'] = '0';
@@ -277,7 +421,8 @@ $saveQuickCustomer = function () {
     $fallbackPhone = 'QUICK-'.str($data['quick_customer_name'])->slug('-')->limit(20, '').'-'.now()->format('His');
 
     $customer = Customer::create([
-        'branch_id' => $data['quick_customer_branch_id'] ?: null,
+        'company_id' => $this->company_id,
+        'branch_id' => $customerBranch,
         'name' => $data['quick_customer_name'],
         'phone' => $data['quick_customer_phone'] ?: $fallbackPhone,
         'email' => $data['quick_customer_email'] ?: null,
@@ -359,7 +504,7 @@ $updatedCart = function ($value = null, $key = null) {
     }
 };
 
-$locationBalancesForProduct = function (int $productId) {
+$locationBalancesForProduct = protect(function (int $productId) {
     $preferredId = filled($this->stock_location_id) ? (int) $this->stock_location_id : null;
 
     return $this->allowedSaleLocations()
@@ -367,18 +512,18 @@ $locationBalancesForProduct = function (int $productId) {
             return [
                 'id' => $location->id,
                 'name' => InventorySettings::stockLocationLabel($location),
-                'stock' => app(InventoryService::class)->getProductStock($productId, $location->id, (int) $this->branch_id),
+                'stock' => app(InventoryService::class)->getProductStock($productId, $location->id, (int) $this->branch_id, $this->company_id),
             ];
         })
         ->sortBy(fn (array $row): array => [$row['id'] === $preferredId ? 0 : 1, $row['name']])
         ->values();
-};
+});
 
-$stockByLocationForProduct = function (int $productId) {
+$stockByLocationForProduct = protect(function (int $productId) {
     return $this->locationBalancesForProduct($productId)
         ->filter(fn (array $row): bool => $row['stock'] > 0)
         ->values();
-};
+});
 
 $changeLineLocation = function (int $index, $locationId): void {
     if (! isset($this->cart[$index])) {
@@ -391,6 +536,12 @@ $changeLineLocation = function (int $index, $locationId): void {
     }
     $locationId = (int) $locationId;
     $productId = (int) $this->cart[$index]['product_id'];
+    $product = $this->products()->find($productId);
+    if (! $product) {
+        $this->addError('cart', __('pos_quotations.product_unavailable', ['line' => $index + 1]));
+
+        return;
+    }
     $locations = $this->stockByLocationForProduct($productId);
     $selected = $locations->firstWhere('id', $locationId);
     if (! $selected) {
@@ -407,17 +558,22 @@ $changeLineLocation = function (int $index, $locationId): void {
 
         return;
     }
-    $this->cart[$index]['stock_location_id'] = $locationId;
-    $this->cart[$index]['stock_location_name'] = $selected['name'];
-    $product = Product::query()->findOrFail($productId);
-    $price = $this->priceForProduct($product,
-        filled($this->cart[$index]['product_unit_conversion_id'] ?? null) ? (int) $this->cart[$index]['product_unit_conversion_id'] : null,
-        $locationId);
+    try {
+        $price = $this->priceForProduct($product,
+            filled($this->cart[$index]['product_unit_conversion_id'] ?? null) ? (int) $this->cart[$index]['product_unit_conversion_id'] : null,
+            $locationId);
+    } catch (ValidationException $exception) {
+        $this->addError("cart.{$index}.product_unit_conversion_id", $exception->validator->errors()->first());
+
+        return;
+    }
     if ($price === '') {
         $this->addError("cart.{$index}.unit_price", 'No '.$this->sale_type.' price is configured for this unit.');
 
         return;
     }
+    $this->cart[$index]['stock_location_id'] = $locationId;
+    $this->cart[$index]['stock_location_name'] = $selected['name'];
     $this->cart[$index]['unit_price'] = $price;
     $this->cart[$index]['tax_amount'] = (string) app(InventoryService::class)->saleTaxPerUnit($product, (float) $price);
     $this->dispatch('money-input-updated', model: "cart.{$index}.unit_price", value: $price);
@@ -438,7 +594,7 @@ $changeLineLocation = function (int $index, $locationId): void {
 
 $changeLineUnit = function (int $index, string $selection): void {
     $item = $this->cart[$index] ?? null;
-    $product = $item ? Product::query()->with(['unit', 'sellingUnit'])->find($item['product_id']) : null;
+    $product = $item ? $this->products()->find($item['product_id'] ?? null) : null;
 
     if (! $product) {
         return;
@@ -499,7 +655,8 @@ $changeLineUnit = function (int $index, string $selection): void {
 };
 
 $addProduct = function (int $productId, $locationId = null) {
-    $locations = $this->stockByLocationForProduct($productId);
+    $product = $this->products()->find($productId);
+    $locations = $product ? $this->stockByLocationForProduct($productId) : collect();
     if ($locations->isEmpty()) {
         $this->addError('cart', __('application.this_product_has_no_stock_in_an_authorised_selling_location_e9e0b0d4'));
 
@@ -521,7 +678,6 @@ $addProduct = function (int $productId, $locationId = null) {
     }
     $this->resetErrorBag('cart');
 
-    $product = Product::query()->with(['category', 'measurementType', 'unit', 'sellingUnit', 'size', 'unitConversions.unit'])->findOrFail($productId);
     $supportsFractionalSales = $product->allowsDecimalQuantities();
     $conversionFactor = $product->saleConversionFactor();
     $baseStock = (float) $selectedLocation['stock'];
@@ -598,7 +754,7 @@ $addBarcode = function () {
             return;
         }
     }
-    $product = Product::where('barcode', $this->barcode)->first();
+    $product = $this->products()->where('barcode', $this->barcode)->first();
     if ($product) {
         $this->addProduct($product->id);
         $this->barcode = '';
@@ -730,7 +886,7 @@ $resetCompletedSale = function () {
     $this->sale_date = $this->companyToday();
     $this->backdate_confirmed = false;
     $this->cart = [];
-    $this->payments = [['payment_method' => \App\Services\PaymentMethodService::defaultValue(null, \App\Support\InventorySettings::branchId()), 'amount' => '0', 'reference_number' => '']];
+    $this->payments = [['payment_method' => \App\Services\PaymentMethodService::defaultValue($this->company_id, (int) $this->branch_id), 'amount' => '0', 'reference_number' => '']];
     $this->customer_id = '';
     $this->sale_type = 'retail';
     $this->discount_mode = 'none';
@@ -745,7 +901,7 @@ $resetCompletedSale = function () {
     $this->submission_token = (string) str()->uuid();
 };
 
-$companyToday = fn (): string => app(\App\Support\PosSaleDate::class)->today(auth()->user()->company_id);
+$companyToday = fn (): string => app(\App\Support\PosSaleDate::class)->today($this->company_id);
 $canBackdate = fn (): bool => app(\App\Support\PosSaleDate::class)->canBackdate(auth()->user());
 $resetSaleDate = function (): void { $this->sale_date = $this->companyToday(); $this->backdate_confirmed = false; };
 $updatedSaleDate = function (): void { $this->backdate_confirmed = false; };
@@ -1170,6 +1326,9 @@ $completeSale = function (InventoryService $inventory) {
     $this->resetErrorBag();
 
     try {
+        if (! auth()->user()->canAccessBranch((int) $this->branch_id)) {
+            throw ValidationException::withMessages(['cart' => __('application.you_cannot_access_the_selected_branch_adb0a734')]);
+        }
         if ($this->source_order_id && ! $this->reviewed_order_token) {
             throw ValidationException::withMessages(['order' => __('sales_orders.review_required')]);
         }
@@ -1220,7 +1379,7 @@ $completeSale = function (InventoryService $inventory) {
         foreach ($this->cart as $index => $item) {
             $locationId = (int) $item['stock_location_id'];
             if (! $locations->has($locationId)) {
-                $product = Product::query()->where('company_id', auth()->user()->company_id)->find($item['product_id']);
+                $product = $this->products()->find($item['product_id']);
                 throw ValidationException::withMessages(["cart.{$index}.stock_location_id" => InventorySettings::posLocationError(
                     auth()->user(), (int) $this->branch_id, $locationId,
                     $product?->displayNameWithSize() ?? __('pos_quotations.cart_line', ['line' => $index + 1]),
@@ -1284,7 +1443,7 @@ $completeSale = function (InventoryService $inventory) {
             posCheckout: true,
         );
 
-        $showReceipt = (bool) InventorySettings::current()->show_receipt_after_sale;
+        $showReceipt = (bool) InventorySettings::forCompany($this->company_id)?->show_receipt_after_sale;
         $this->resetCompletedSale();
         if ($showReceipt) {
             $this->redirectRoute('sales.receipt', $sale, navigate: true);
@@ -1331,13 +1490,15 @@ $completeSale = function (InventoryService $inventory) {
         $paidAmount = $this->paidTotal();
         $remainingCredit = max(0, round($this->grandTotal() - $paidAmount, 2));
         $selectedCustomer = $creditEnabled && $remainingCredit > 0 && $customer_id
-            ? Customer::query()->where('company_id', auth()->user()->company_id)->where('branch_id', $branch_id)
-                ->where('status', 'active')->where(fn ($query) => $query->whereNull('is_system_customer')->orWhere('is_system_customer', false))
-                ->find($customer_id)
+            ? PosCatalog::customers(auth()->user(), (int) $branch_id)->find((int) $customer_id)
             : null;
     @endphp
 
     <x-page-header title="{{ __('application.pos_sales_450223da') }}" description="{{ __('application.build_one_sale_from_any_authorised_selling_location_7444c542') }}" :breadcrumbs="['Dashboard' => route('dashboard'), 'POS Sales' => null]" />
+
+    @if ($draft_warning)
+        <p role="status" class="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100">{{ $draft_warning }}</p>
+    @endif
 
     @if ($quote_feedback)
         <div role="status" class="mb-4 rounded-lg bg-emerald-50 p-3 text-sm font-bold text-emerald-900 dark:bg-emerald-950 dark:text-emerald-100">
@@ -1435,9 +1596,8 @@ $completeSale = function (InventoryService $inventory) {
 
             @php
                 $products = $locationReady
-                    ? Product::with(['category', 'measurementType', 'unit', 'sellingUnit', 'size', 'unitConversions.unit'])
-                        ->where('status', 'active')
-                        ->when($search, fn ($query) => $query->where(fn ($q) => $q->where('name', 'like', "%{$search}%")->orWhere('sku', 'like', "%{$search}%")->orWhere('barcode', 'like', "%{$search}%")->orWhereHas('size', fn ($size) => $size->where('name', 'like', "%{$search}%")->orWhere('symbol', 'like', "%{$search}%"))))
+                    ? $this->products()
+                        ->when($search, fn ($query) => $query->where(fn ($q) => $q->where('name', 'like', "%{$search}%")->orWhere('sku', 'like', "%{$search}%")->orWhere('barcode', 'like', "%{$search}%")->orWhereHas('size', fn ($size) => $size->where('company_id', $company_id)->where(fn ($value) => $value->where('name', 'like', "%{$search}%")->orWhere('symbol', 'like', "%{$search}%")))))
                         ->orderBy('name')
                         ->take(24)
                         ->get()
@@ -1475,7 +1635,7 @@ $completeSale = function (InventoryService $inventory) {
                         <div class="mt-3.5 min-w-0">
                             <p class="line-clamp-2 text-[20px] font-bold leading-6 text-[#111827]">{{ $product->displayName() }}</p>
                             <p class="mt-1 text-[14px] text-[#6B7280]">{{ $sellingUnitLabel ?: '-' }} · {{ $product->measurementType?->name ?? str($product->measurementCode())->title() }}</p>
-                            @php $alsoSoldBy = $product->unitConversions->filter(fn ($row) => $row->active && $row->can_sell)->pluck('unit.short_name')->filter()->join(', '); @endphp
+                            @php $alsoSoldBy = $product->unitConversions->filter(fn ($row) => $row->active && $row->can_sell && $row->unit?->status === 'active')->pluck('unit.short_name')->filter()->join(', '); @endphp
                             @if ($alsoSoldBy)<p class="mt-0.5 text-[12px] font-semibold text-cyan-700">{{ __('application.also_sold_by_5af202d2') }} {{ $alsoSoldBy }}</p>@endif
                             @if ($product->sizeLabel())
                                 <p class="mt-0.5 text-[13px] font-semibold text-[#6B7280]">{{ $t(__('application.size_b7152342')) }}: {{ $product->sizeLabel() }}</p>
@@ -1558,7 +1718,7 @@ $completeSale = function (InventoryService $inventory) {
                 <div class="flex gap-2">
                     <select wire:model.live="customer_id" class="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-navy-950">
                         <option value="">{{ $t(__('application.walk_in_customer_90cd7712')) }}</option>
-                        @foreach (Customer::where('status', 'active')->where(fn ($query) => $query->where('is_system_customer', false)->orWhereNull('is_system_customer'))->orderBy('name')->get() as $customer)
+                        @foreach (PosCatalog::customers(auth()->user(), (int) $branch_id)->orderBy('name')->get() as $customer)
                             <option value="{{ $customer->id }}">{{ $customer->displayName() }} / {{ \App\Support\UiText::label($customer->customer_type) }}</option>
                         @endforeach
                     </select>
@@ -1638,12 +1798,12 @@ $completeSale = function (InventoryService $inventory) {
                         $conversionFactor = max(0.0001, (float) ($item['conversion_factor'] ?? 1));
                         $usesDirectConversion = (bool) ($item['uses_direct_conversion'] ?? false);
                         $baseQuantity = $usesDirectConversion ? $quantity * $conversionFactor : $quantity / $conversionFactor;
-                        $lineLocationBalances = $this->stockByLocationForProduct((int) ($item['product_id'] ?? 0));
+                        $lineProduct = $this->products()->find($item['product_id'] ?? null);
+                        $lineLocationBalances = $lineProduct ? $this->stockByLocationForProduct($lineProduct->id) : collect();
                         $selectedLineLocation = $lineLocationBalances->firstWhere('id', (int) ($item['stock_location_id'] ?? 0));
                         $availableBaseQuantity = (float) ($selectedLineLocation['stock'] ?? 0);
                         $availableSellingQuantity = $usesDirectConversion ? $availableBaseQuantity / $conversionFactor : $availableBaseQuantity * $conversionFactor;
-                        $lineProduct = Product::query()->with(['unit', 'sellingUnit', 'unitConversions.unit'])->find($item['product_id'] ?? null);
-                        $lineConversions = $lineProduct?->unitConversions?->filter(fn ($row) => $row->active && $row->can_sell) ?? collect();
+                        $lineConversions = $lineProduct?->unitConversions?->filter(fn ($row) => $row->active && $row->can_sell && $row->unit?->status === 'active') ?? collect();
                         $quantityStep = (string) ($item['quantity_step'] ?? 1);
                         $minimumQuantity = (string) ($item['minimum_sale_quantity'] ?? 1);
                     @endphp
@@ -1902,9 +2062,9 @@ $completeSale = function (InventoryService $inventory) {
 
                 <label class="block text-sm font-bold text-slate-700 dark:text-slate-200">
                     {{ $t(__('application.branch_1627510b')) }}
-                    <select wire:model="quick_customer_branch_id" class="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-navy-950" @disabled($source_order_id || \App\Support\BranchAccess::restricted())>
+                    <select wire:model="quick_customer_branch_id" class="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-navy-950" @disabled($source_order_id || BranchAccess::restricted())>
                         <option value="">{{ $t(__('application.global_customer_20d38e15')) }}</option>
-                        @foreach (Branch::orderBy('name')->get() as $branch)
+                        @foreach (BranchAccess::branches(auth()->user())->orderBy('name')->get() as $branch)
                             <option value="{{ $branch->id }}">{{ $branch->name }}</option>
                         @endforeach
                     </select>

@@ -113,6 +113,8 @@ class InventorySettings
                 ->values();
 
             $hasExplicitAssignments = $user->stockLocations()
+                ->where('stock_locations.company_id', $user->company_id)
+                ->wherePivot('company_id', $user->company_id)
                 ->where('stock_locations.branch_id', $branchId)
                 ->exists();
 
@@ -121,7 +123,10 @@ class InventorySettings
             }
         }
 
-        if (! self::warehouseEnabled()) {
+        $warehouseEnabled = $user
+            ? (bool) self::forCompany((int) $user->company_id)?->enable_warehouse
+            : self::warehouseEnabled();
+        if (! $warehouseEnabled) {
             $inventory = app(InventoryService::class);
             $location = $provisionDispensing
                 ? $inventory->getDispensingLocation($branchId)
@@ -133,6 +138,7 @@ class InventorySettings
         $types = $user?->allowedSalesLocationTypes() ?: ['dispensing'];
 
         return StockLocation::query()
+            ->when($user, fn ($query) => $query->where('company_id', $user->company_id))
             ->where(fn ($query) => $query->where('branch_id', $branchId)->orWhereNull('branch_id'))
             ->where('status', 'active')
             ->where('is_active', true)
@@ -190,7 +196,8 @@ class InventorySettings
     private static function saleAssignments(?User $user): array
     {
         return $user && ! $user->hasRole('Super Admin', 'web')
-            ? $user->stockLocations()->pluck('user_stock_locations.can_sell', 'stock_locations.id')->all()
+            ? $user->stockLocations()->where('stock_locations.company_id', $user->company_id)
+                ->wherePivot('company_id', $user->company_id)->pluck('user_stock_locations.can_sell', 'stock_locations.id')->all()
             : [];
     }
 

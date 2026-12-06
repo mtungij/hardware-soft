@@ -24,6 +24,7 @@ use App\Models\User;
 use App\Support\AuthorizationScope;
 use App\Support\InventorySettings;
 use App\Support\NumberFormatter;
+use App\Support\PosCatalog;
 use App\Support\PosDiscount;
 use App\Support\PosSaleDate;
 use App\Support\UiText;
@@ -148,22 +149,23 @@ class InventoryService
             ->get();
     }
 
-    public function getProductStock(int $productId, int $stockLocationId, ?int $branchId): float
+    public function getProductStock(int $productId, int $stockLocationId, ?int $branchId, ?int $companyId = null): float
     {
-        return $this->getProductStocks([$productId], $stockLocationId, $branchId)[$productId] ?? 0;
+        return $this->getProductStocks([$productId], $stockLocationId, $branchId, $companyId)[$productId] ?? 0;
     }
 
     /**
      * @param  array<int, int>  $productIds
      * @return array<int, float>
      */
-    public function getProductStocks(array $productIds, int $stockLocationId, ?int $branchId): array
+    public function getProductStocks(array $productIds, int $stockLocationId, ?int $branchId, ?int $companyId = null): array
     {
         if ($productIds === []) {
             return [];
         }
 
         return StockMovement::query()
+            ->when($companyId !== null, fn ($query) => $query->where('company_id', $companyId))
             ->whereIn('product_id', $productIds)
             ->where('stock_location_id', $stockLocationId)
             ->when($branchId !== null, fn ($query) => $query->where('branch_id', $branchId))
@@ -211,17 +213,17 @@ class InventoryService
             ->sum(fn (StockLocation $location) => $this->getProductStock($productId, $location->id, $branchId));
     }
 
-    public function getAverageCost(int $productId, int $stockLocationId, ?int $branchId = null): float
+    public function getAverageCost(int $productId, int $stockLocationId, ?int $branchId = null, ?int $companyId = null): float
     {
-        $companyId = $branchId === null
-            ? StockLocation::query()->whereKey($stockLocationId)->value('company_id')
-            : null;
+        if ($companyId === null && $branchId === null) {
+            $companyId = StockLocation::query()->whereKey($stockLocationId)->value('company_id');
+        }
 
         $incoming = StockMovement::query()
             ->where('product_id', $productId)
             ->where('stock_location_id', $stockLocationId)
             ->when($branchId !== null, fn ($query) => $query->where('branch_id', $branchId))
-            ->when($branchId === null && $companyId !== null, fn ($query) => $query->where('company_id', $companyId))
+            ->when($companyId !== null, fn ($query) => $query->where('company_id', $companyId))
             ->whereIn('movement_type', StockMovement::POSITIVE_TYPES)
             ->whereNotNull('unit_cost')
             ->selectRaw('SUM(quantity) AS incoming_quantity, SUM(quantity * unit_cost) AS incoming_value')
@@ -547,12 +549,14 @@ class InventoryService
                 throw ValidationException::withMessages(['cart' => __('application.cart_is_required_126fe8e3')]);
             }
 
+            $cashier = User::withoutGlobalScope(CompanyScope::class)->findOrFail($createdBy);
+            $companyId = (int) $cashier->company_id;
+            abort_unless($companyId && $cashier->can('sales.create') && $cashier->canAccessBranch($branchId), 403);
+
             $quotation = null;
             $vatEnabled = true;
             if ($sourceQuotationId !== null) {
                 abort_if($useApprovedSnapshotPrices, 403);
-                $cashier = User::withoutGlobalScopes()->findOrFail($createdBy);
-                abort_unless($cashier->can('sales.create') && $cashier->canAccessBranch($branchId), 403);
                 $posQuotes = app(PosQuotationService::class);
                 $quotation = $posQuotes->find($cashier, $sourceQuotationId, 'quotations.convert', lock: true);
                 abort_unless((int) $quotation->branch_id === $branchId, 403);
@@ -564,10 +568,8 @@ class InventoryService
             $order = null;
             if ($sourceOrderId !== null) {
                 abort_if($sourceQuotationId !== null || $useApprovedSnapshotPrices, 403);
-                $orderCashier = User::withoutGlobalScopes()->findOrFail($createdBy);
-                abort_unless($orderCashier->can('sales.create') && $orderCashier->canAccessBranch($branchId), 403);
                 $orders = app(SalesOrderService::class);
-                $order = $orders->find($orderCashier, $sourceOrderId, 'sales_orders.convert', lock: true);
+                $order = $orders->find($cashier, $sourceOrderId, 'sales_orders.convert', lock: true);
                 abort_unless((int) $order->branch_id === $branchId, 403);
                 if ($order->status === 'completed' && filled($idempotencyKey)) {
                     $prior = $order->sale()->where('idempotency_key', $idempotencyKey)->where('created_by', $createdBy)->first();
@@ -579,10 +581,8 @@ class InventoryService
                 $orders->ensureOriginalLocations($orders->lines($order), $cart);
             }
 
-            $preferredLocation = StockLocation::query()->whereKey($stockLocationId)->lockForUpdate()->firstOrFail();
-            $companyId = (int) $preferredLocation->company_id;
-            $cashier = User::withoutGlobalScope(CompanyScope::class)->where('company_id', $companyId)->findOrFail($createdBy);
-            abort_unless($cashier->can('sales.create') && $cashier->canAccessBranch($branchId), 403);
+            $preferredLocation = StockLocation::query()->where('company_id', $companyId)
+                ->whereKey($stockLocationId)->lockForUpdate()->firstOrFail();
             abort_if(($quotation && (int) $quotation->company_id !== $companyId) || ($order && (int) $order->company_id !== $companyId), 403);
             $companySettings = Setting::withoutGlobalScopes()->where('company_id', $companyId)->first();
             if ($posCheckout || $order) {
@@ -693,6 +693,10 @@ class InventoryService
             $preparedItems = [];
             $requestedByLocation = [];
 
+            $products = ($posCheckout || $quotation || $order)
+                ? PosCatalog::products($cashier, withConversions: false)
+                : Product::query()->where('company_id', $companyId)->with(['category', 'measurementType', 'size', 'unit', 'sellingUnit']);
+
             foreach ($cart as $index => $row) {
                 $locationId = (int) ($row['stock_location_id'] ?? $preferredLocation->id);
                 /** @var StockLocation|null $location */
@@ -704,10 +708,7 @@ class InventoryService
                 if (array_key_exists('stock_location_id', $row) && ! InventorySettings::canUserSellFromLocation($cashier, $location)) {
                     throw ValidationException::withMessages(["cart.{$index}.stock_location_id" => __('application.you_are_not_authorised_to_sell_from_this_location_255677d6')]);
                 }
-                $product = Product::query()
-                    ->with(['category', 'measurementType', 'size', 'unit', 'sellingUnit'])
-                    ->where('company_id', $companyId)
-                    ->whereKey($row['product_id'] ?? null)
+                $product = (clone $products)->whereKey($row['product_id'] ?? null)
                     ->lockForUpdate()
                     ->first();
 
@@ -860,6 +861,7 @@ class InventoryService
                 }
 
                 $lineTotal = $netTotal + $itemTax;
+                $baseUnitCost = $this->getAverageCost($product->id, $location->id, $branchId, $companyId);
                 $subtotal += $gross;
                 $discount += $itemDiscount;
                 $tax += $rawLineTax ?? $itemTax;
@@ -892,9 +894,9 @@ class InventoryService
                     'tax_amount' => $itemTax,
                     'line_total' => $lineTotal,
                     'unit_cost' => $selectedConversion || $explicitBaseUnit
-                        ? $this->getAverageCost($product->id, $location->id, $branchId) * $conversionFactor
-                        : $this->getAverageCost($product->id, $location->id, $branchId) / $conversionFactor,
-                    'base_unit_cost' => $this->getAverageCost($product->id, $location->id, $branchId),
+                        ? $baseUnitCost * $conversionFactor
+                        : $baseUnitCost / $conversionFactor,
+                    'base_unit_cost' => $baseUnitCost,
                     'location_base_unit_cost' => $this->getLocationAcquisitionCost($product->id, $location->id, $branchId),
                 ];
             }
@@ -1100,6 +1102,7 @@ class InventoryService
                 ]);
 
                 StockMovement::create([
+                    'company_id' => $companyId,
                     'branch_id' => $branchId,
                     'product_id' => $item['product']->id,
                     'stock_location_id' => $location->id,

@@ -79,15 +79,23 @@ class ProductUnitConversionService
 
     public function resolveForSale(Product $product, ?int $conversionId, bool $useLoaded = false): ?ProductUnitConversion
     {
-        if ($useLoaded && $conversionId && $product->relationLoaded('unitConversions')) {
-            $conversion = $product->unitConversions->firstWhere('id', $conversionId);
-            if ($conversion && $conversion->active && $conversion->can_sell && (int) $conversion->company_id === (int) $product->company_id) {
-                return $conversion->loadMissing('unit');
-            }
+        if (! $conversionId) {
+            return null;
+        }
+
+        $conversion = $useLoaded && $product->relationLoaded('unitConversions')
+            ? $product->unitConversions->firstWhere('id', $conversionId)
+            : $this->resolve($product, $conversionId, 'can_sell');
+        $conversion?->loadMissing('unit');
+        if (! $conversion || ! $conversion->active || ! $conversion->can_sell
+            || (int) $conversion->company_id !== (int) $product->company_id
+            || (int) $conversion->product_id !== (int) $product->id
+            || (int) $conversion->unit?->company_id !== (int) $product->company_id
+            || $conversion->unit?->status !== 'active') {
             throw ValidationException::withMessages(['unit' => __('application.the_selected_product_unit_is_inactive_or_not_allowed_for_this_transaction_d0da7eca')]);
         }
 
-        return $this->resolve($product, $conversionId, 'can_sell');
+        return $conversion;
     }
 
     /**
