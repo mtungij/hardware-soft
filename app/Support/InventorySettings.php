@@ -225,9 +225,9 @@ class InventorySettings
         return $location->name ?: (StockLocation::TYPES[$location->type] ?? str($location->type)->headline()->toString());
     }
 
-    public static function branchId(): int
+    public static function branchId(?User $user = null): int
     {
-        $user = auth()->user();
+        $user ??= auth()->user();
         if ($user?->branch_id) {
             return (int) $user->branch_id;
         }

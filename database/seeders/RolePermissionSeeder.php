@@ -2,10 +2,11 @@
 
 namespace Database\Seeders;
 
+use App\Models\Role;
 use App\Services\CompanyRoleService;
+use App\Support\AdminRolePermissions;
 use Illuminate\Database\Seeder;
 use Spatie\Permission\Models\Permission;
-use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
 
 class RolePermissionSeeder extends Seeder
@@ -194,8 +195,17 @@ class RolePermissionSeeder extends Seeder
             }
         }
 
-        $this->newTemplateRole('Super Admin')?->syncPermissions(Permission::where('guard_name', $this->guard)->get());
-        $this->newTemplateRole('Admin')?->syncPermissions(Permission::where('guard_name', $this->guard)->get());
+        foreach (['Super Admin' => 'Admin', 'Admin' => 'Super Admin'] as $name => $counterpart) {
+            if ($role = $this->newTemplateRole($name)) {
+                // Use the catalog defaults only on a fresh install. Creating a missing
+                // template on an upgraded installation must respect its existing peer.
+                $permissions = $this->newTemplateRole($counterpart)
+                    ? Permission::where('guard_name', $this->guard)->get()
+                    : Role::query()->whereNull('company_id')->where('guard_name', $this->guard)
+                        ->where('name', $counterpart)->firstOrFail()->permissions->where('guard_name', $this->guard);
+                $role->syncPermissions($permissions);
+            }
+        }
         $this->newTemplateRole('Manager')?->syncPermissions(Permission::where('guard_name', $this->guard)->get());
         $this->newTemplateRole('Manager')?->revokePermissionTo('company-settings.update');
         $this->newTemplateRole('Manager')?->revokePermissionTo('production.manage_machines');
@@ -357,15 +367,9 @@ class RolePermissionSeeder extends Seeder
             'internal_sales.view', 'location_prices.view', 'reports.internal_sales', 'reports.internal_acquisitions', 'reports.location_margins', 'internal_sales.print_delivery_note', 'internal_sales.print_value_note', 'internal_sales.view_cost', 'internal_sales.view_margin',
         ]);
 
-        foreach ($roles as $roleName) {
+        foreach (array_diff($roles, ['Admin', 'Super Admin']) as $roleName) {
             $this->newTemplateRole($roleName)?->givePermissionTo('create expenses');
         }
-
-        $this->newTemplateRole('Super Admin')?->givePermissionTo($whatsAppPermissions);
-        $this->newTemplateRole('Admin')?->givePermissionTo($whatsAppPermissions);
-
-        $this->newTemplateRole('Super Admin')?->givePermissionTo($smsPermissions);
-        $this->newTemplateRole('Admin')?->givePermissionTo($smsPermissions);
         $this->newTemplateRole('Manager')?->revokePermissionTo(['sms.settings.view', 'sms.settings.manage', 'sms.test']);
         $this->newTemplateRole('Cashier')?->givePermissionTo('sms.send');
 
@@ -378,7 +382,8 @@ class RolePermissionSeeder extends Seeder
             }
         }
 
-        // Existing templates and company roles are never modified, including empty roles.
+        // Existing Admin grants and scope settings stay as configured.
+        AdminRolePermissions::synchronize(null, $this->guard);
 
         app(PermissionRegistrar::class)->forgetCachedPermissions();
     }

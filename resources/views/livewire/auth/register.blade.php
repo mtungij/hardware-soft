@@ -2,14 +2,17 @@
 
 use App\Models\Branch;
 use App\Models\Company;
+use App\Models\Setting;
 use App\Models\User;
+use App\Services\CompanyRoleService;
+use App\Services\PaymentMethodService;
+use Database\Seeders\RolePermissionSeeder;
 use Illuminate\Auth\Events\Registered;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rules;
-use Spatie\Permission\Models\Role;
 
 use function Livewire\Volt\layout;
 use function Livewire\Volt\rules;
@@ -69,6 +72,18 @@ $register = function () {
             'status' => 'active',
         ]);
 
+        Setting::create([
+            'company_id' => $company->id,
+            'company_name' => $company->company_name,
+            'default_branch_id' => $branch->id,
+            'inventory_mode' => 'single_location',
+            'enable_warehouse' => false,
+        ]);
+
+        PaymentMethodService::seedDefaults($company->id);
+        app(RolePermissionSeeder::class)->run();
+        $admin = app(CompanyRoleService::class)->provision($company)->firstWhere('name', 'Admin');
+
         $user = User::create([
             'company_id' => $company->id,
             'branch_id' => $branch->id,
@@ -79,9 +94,7 @@ $register = function () {
             'password' => Hash::make($validated['password']),
         ]);
 
-        if (Role::query()->where('name', 'Admin')->exists()) {
-            $user->assignRole('Admin');
-        }
+        $user->assignRole($admin);
 
         return $user;
     });

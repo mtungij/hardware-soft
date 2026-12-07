@@ -17,6 +17,7 @@ use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
 use Illuminate\Support\Collection;
 use Illuminate\Validation\ValidationException;
+use Spatie\Permission\Contracts\Permission;
 use Spatie\Permission\Traits\HasRoles;
 use Throwable;
 
@@ -25,7 +26,46 @@ use Throwable;
 class User extends Authenticatable
 {
     /** @use HasFactory<UserFactory> */
-    use HasCompany, HasFactory, HasRoles, Notifiable;
+    use HasCompany, HasFactory, HasRoles, Notifiable {
+        getPermissionsViaRoles as private getAssignedRolePermissions;
+        hasPermissionViaRole as private hasAssignedRolePermission;
+    }
+
+    protected function hasPermissionViaRole(Permission $permission): bool
+    {
+        if ($this->hasAssignedRolePermission($permission)) {
+            return true;
+        }
+
+        $admin = $this->correspondingAdminRole($permission->guard_name);
+
+        return $admin && $permission->roles->contains(fn (Role $role) => (int) $role->id === (int) $admin->id);
+    }
+
+    public function getPermissionsViaRoles(): Collection
+    {
+        $assigned = $this->getAssignedRolePermissions();
+        $guard = $this->getDefaultGuardName();
+        $admin = $this->correspondingAdminRole($guard);
+
+        return $admin ? $assigned->merge($admin->permissions->where('guard_name', $guard))->unique('id')->sort()->values() : $assigned;
+    }
+
+    private function correspondingAdminRole(string $guard): ?Role
+    {
+        if (! $this->company_id || ! $this->hasRole('Super Admin', $guard)
+            || ! $this->roles->contains(fn (Role $role) => $role->name === 'Super Admin'
+                && $role->guard_name === $guard
+                && ($role->company_id === null || (int) $role->company_id === (int) $this->company_id))) {
+            return null;
+        }
+
+        // A legacy shared assignment stays shared. Resolve the Admin role inside
+        // this user's company without writing that company's grants to the template.
+        $companyId = (int) $this->company_id;
+
+        return once(fn () => Role::namedForCompany('Admin', $companyId, $guard));
+    }
 
     protected function getStoredRole($role): \Spatie\Permission\Contracts\Role
     {
@@ -108,7 +148,7 @@ class User extends Authenticatable
 
     public function canAccessPos(): bool
     {
-        return $this->hasAnyRole(['Super Admin', 'Admin', 'Manager', 'Cashier']);
+        return $this->can('sales.create');
     }
 
     /**

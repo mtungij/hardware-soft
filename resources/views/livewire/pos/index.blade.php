@@ -105,7 +105,17 @@ hydrate(function () {
 updating(['branch_id' => function ($value) {
     $branch = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
     abort_unless($branch && auth()->user()->canAccessBranch($branch), 403);
+    abort_if($this->cart || $this->pending_quote_id, 409);
 }]);
+
+$updatedBranchId = function () {
+    unset($this->posSaleLocations);
+    $locations = $this->allowedSaleLocations();
+    $this->stock_location_id = $locations->count() === 1 ? (string) $locations->first()->id : '';
+    $this->customer_id = '';
+    $this->quick_customer_branch_id = $this->branch_id;
+    $this->payments = [['payment_method' => \App\Services\PaymentMethodService::defaultValue($this->company_id, (int) $this->branch_id), 'amount' => '0', 'reference_number' => '']];
+};
 
 $products = protect(fn () => PosCatalog::products(auth()->user())->where('status', 'active'));
 
@@ -1486,6 +1496,9 @@ $completeSale = function (InventoryService $inventory) {
         $allowedLocations = $this->allowedSaleLocations();
         $selectedSaleLocation = $this->currentSaleLocation();
         $locationReady = $allowedLocations->isNotEmpty();
+        $sellingBranches = BranchAccess::restricted()
+            ? collect()
+            : BranchAccess::branches(auth()->user())->orderBy('name')->get(['id', 'name']);
         $creditEnabled = $this->usesCreditPayment();
         $paidAmount = $this->paidTotal();
         $remainingCredit = max(0, round($this->grandTotal() - $paidAmount, 2));
@@ -1552,6 +1565,16 @@ $completeSale = function (InventoryService $inventory) {
     <div class="grid gap-6 xl:grid-cols-[1fr_440px]">
         <div class="space-y-5">
             <x-card>
+                @if ($sellingBranches->count() > 1)
+                    <label class="mb-3 block max-w-xs text-sm font-bold" for="pos-branch">
+                        {{ __('application.branch_1627510b') }}
+                        <select id="pos-branch" wire:model.live="branch_id" class="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-navy-950" @disabled($cart || $pending_quote_id)>
+                            @foreach ($sellingBranches as $sellingBranch)
+                                <option value="{{ $sellingBranch->id }}">{{ $sellingBranch->name }}</option>
+                            @endforeach
+                        </select>
+                    </label>
+                @endif
                 <div class="grid gap-3 md:grid-cols-3">
                     <input wire:model.live.debounce.300ms="search" class="rounded-lg border border-slate-200 bg-slate-50 px-3 py-3 text-sm dark:border-slate-700 dark:bg-white/5" placeholder="{{ $t(__('application.search_products_b73f756b')) }}">
                     <input wire:model="barcode" wire:keydown.enter="addBarcode" class="rounded-lg border border-slate-200 bg-slate-50 px-3 py-3 text-sm disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-white/5" placeholder="{{ $t(__('application.barcode_input_1f27b2ce')) }}" @disabled(! $locationReady)>

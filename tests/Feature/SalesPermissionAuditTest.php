@@ -68,7 +68,8 @@ test('super admin cancellation can be revoked and granted through the original e
     auth()->logout();
     expect(auth('web')->attempt(['email' => $this->admin->email, 'password' => 'password']))->toBeTrue();
     $this->actingAs(auth('web')->user());
-    $component = Volt::test('roles.index')->call('editRole', $this->role->id)->assertSet('permissions', ['roles.manage', 'sales.view', 'sales.create']);
+    $component = Volt::test('roles.index')->call('editRole', $this->role->id);
+    expect($component->get('permissions'))->toEqualCanonicalizing(['roles.manage', 'sales.view', 'sales.create']);
     expect($this->admin->fresh()->can('sales.cancel'))->toBeFalse();
     $this->get(route('sales.cancel', $this->sale))->assertForbidden();
     $this->get(route('sales.index', ['view' => 'invoices']))->assertOk()->assertDontSee(route('sales.cancel', $this->sale), false);

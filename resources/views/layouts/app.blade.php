@@ -124,7 +124,7 @@
                     ['label' => __('messages.staff.nav.production_reports'), 'route' => 'production.reports.index', 'icon' => 'chart', 'permission' => 'production.view_reports', 'show' => $productionReportsVisible],
                 ]],
                 ['label' => __('messages.staff.nav.sales_group'), 'icon' => 'sales', 'items' => [
-                    ['label' => __('messages.staff.nav.pos'), 'route' => 'pos.index', 'icon' => 'pos', 'roles' => ['Super Admin', 'Admin', 'Manager', 'Cashier']],
+                    ['label' => __('messages.staff.nav.pos'), 'route' => 'pos.index', 'icon' => 'pos', 'permission' => 'sales.create'],
                     ['label' => __('messages.staff.nav.sales'), 'route' => 'sales.index', 'icon' => 'sales', 'roles' => ['Super Admin', 'Admin', 'Manager', 'Cashier', 'Store Keeper', 'Accountant']],
                     ['label' => __('messages.staff.nav.customer_requests'), 'route' => 'customer-requests.index', 'icon' => 'receipt', 'permission' => 'customer_requests.view'],
                     ['label' => __('sales_orders.nav'), 'route' => 'sales-orders.index', 'icon' => 'receipt', 'permission' => 'sales_orders.view'],

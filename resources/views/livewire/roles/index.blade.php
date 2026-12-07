@@ -155,6 +155,9 @@ $deleteRole = function (int $roleId) {
                 @error('permissions') <p class="text-sm text-red-600">{{ $message }}</p> @enderror
                 @error('permissions.*') <p class="text-sm text-red-600">{{ $message }}</p> @enderror
                 <p class="text-xs text-slate-500">{{ __('permissions.company_role_help') }}</p>
+                @if ($name === 'Super Admin')
+                    <p class="text-xs text-slate-500">{{ __('permissions.super_admin_inherits_admin') }}</p>
+                @endif
                 <div class="flex gap-2">
                     <button class="rounded-xl bg-build-orange px-4 py-2.5 text-sm font-black text-white">{{ $role_id ? $t(__('application.update_role_7d1c623c')) : $t(__('application.save_role_2f46bd88')) }}</button>
                     <button type="button" wire:click="clearForm" class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-black dark:border-slate-700">{{ $t(__('application.clear_719ea396')) }}</button>

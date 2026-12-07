@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Company;
 use App\Models\Role;
 use App\Models\User;
+use App\Support\AdminRolePermissions;
 use App\Support\ManufacturingRoleAccess;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
@@ -24,21 +25,25 @@ class CompanyRoleService
             $templates = Role::query()->whereNull('company_id')->where('guard_name', 'web')
                 ->whereIn('name', self::STANDARD_ROLES)->with('permissions')->get();
 
-            return $templates->map(function (Role $template) use ($company) {
+            $roles = $templates->map(function (Role $template) use ($company) {
                 $role = Role::query()->where('company_id', $company->id)->where('guard_name', 'web')
                     ->where('source_role_id', $template->id)->first() ?? Role::query()->firstOrCreate([
                         'company_id' => $company->id, 'name' => $template->name, 'guard_name' => 'web',
                     ], $template->only(['sales_scope', 'stock_scope', 'report_scope']) + ['source_role_id' => $template->id]);
                 if ($role->wasRecentlyCreated) {
-                    $role->syncPermissions($template->permissions->pluck('name')->push('create expenses')->unique()->all());
+                    $role->syncPermissions($template->permissions->where('guard_name', $template->guard_name)->pluck('name')->push('create expenses')->unique()->all());
                 }
 
                 return $role;
             });
+
+            AdminRolePermissions::synchronize($company->id);
+
+            return $roles;
         });
         app(PermissionRegistrar::class)->forgetCachedPermissions();
 
-        return $roles;
+        return $roles->each->unsetRelation('permissions');
     }
 
     public function save(User $actor, ?int $roleId, array $attributes, array $permissions): Role

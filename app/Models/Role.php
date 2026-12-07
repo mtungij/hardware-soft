@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\AdminRolePermissions;
 use App\Support\ManufacturingRoleAccess;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
@@ -21,6 +22,44 @@ class Role extends \Spatie\Permission\Models\Role
         }
 
         return static::query()->create($attributes);
+    }
+
+    public function givePermissionTo(...$permissions): static
+    {
+        return $this->updateAdministratorGrants(fn () => parent::givePermissionTo(...$permissions));
+    }
+
+    public function syncPermissions(...$permissions): static
+    {
+        // Spatie detaches the previous grants before calling givePermissionTo().
+        return $this->isAdministratorRole()
+            ? $this->getConnection()->transaction(fn () => parent::syncPermissions(...$permissions))
+            : parent::syncPermissions(...$permissions);
+    }
+
+    public function revokePermissionTo($permission): static
+    {
+        return $this->updateAdministratorGrants(fn () => parent::revokePermissionTo($permission));
+    }
+
+    private function updateAdministratorGrants(\Closure $update): static
+    {
+        if (! $this->isAdministratorRole()) {
+            return $update();
+        }
+
+        return $this->getConnection()->transaction(function () use ($update) {
+            $result = $update();
+            AdminRolePermissions::synchronize($this->company_id, $this->guard_name);
+            $this->unsetRelation('permissions');
+
+            return $result;
+        });
+    }
+
+    private function isAdministratorRole(): bool
+    {
+        return $this->exists && in_array($this->name, ['Admin', 'Super Admin'], true);
     }
 
     public function scopeForCompany(Builder $query, int $companyId): Builder

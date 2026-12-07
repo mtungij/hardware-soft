@@ -4,20 +4,35 @@ namespace App\Console\Commands;
 
 use App\Models\Role;
 use App\Models\User;
+use App\Support\AdminRolePermissions;
+use App\Support\BranchAccess;
+use App\Support\InventorySettings;
 use App\Support\LegacyPermissionAliases;
 use Illuminate\Console\Command;
+use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Spatie\Permission\Models\Permission;
 
 class AuditPermissions extends Command
 {
-    protected $signature = 'permissions:audit';
+    protected $signature = 'permissions:audit {--staff-id= : Inspect effective grants and POS access for one staff account}';
 
     protected $description = 'Read-only comparison of registered web permissions and literal authorization checks in application source';
 
     public function handle(): int
     {
+        $staff = null;
+        if ($this->option('staff-id') !== null) {
+            $id = filter_var($this->option('staff-id'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            $staff = $id ? User::withoutGlobalScopes()->with(['roles', 'permissions'])->find($id) : null;
+            if (! $staff) {
+                $this->error('Staff account not found.');
+
+                return self::FAILURE;
+            }
+        }
+
         $references = [];
         foreach ([app_path(), resource_path('views'), base_path('routes')] as $directory) {
             foreach (File::allFiles($directory) as $file) {
@@ -60,6 +75,21 @@ class AuditPermissions extends Command
         $registered = Permission::query()->where('guard_name', 'web')->orderBy('name')->pluck('name')->all();
         $missing = array_diff(array_keys($references), $registered);
         $administrationAbilities = ['roles.manage', 'dashboard.view', 'settings.manage', 'company-settings.update', 'products.view', 'stock.view', 'purchases.view', 'accounting.view', 'reports.sales', 'sales.view', 'sales.create', 'sales.cancel', 'whatsapp.view_settings', 'whatsapp.view_logs'];
+        $adminRoles = Role::query()->whereIn('name', ['Admin', 'Super Admin'])->with('permissions')->get()->keyBy('id');
+        $pairs = AdminRolePermissions::pairs()
+            ->get(['admin.id as admin_id', 'super_admin.id as super_admin_id', 'admin.company_id', 'admin.guard_name'])
+            ->map(function ($pair) use ($adminRoles) {
+                $admin = $adminRoles[$pair->admin_id]->permissions->where('guard_name', $pair->guard_name)->pluck('name')->sort()->values();
+                $superAdmin = $adminRoles[$pair->super_admin_id]->permissions->where('guard_name', $pair->guard_name)->pluck('name')->sort()->values();
+
+                return (array) $pair + [
+                    'admin_permissions' => $admin->all(),
+                    'super_admin_permissions' => $superAdmin->all(),
+                    'admin_minus_super_admin' => $admin->diff($superAdmin)->values()->all(),
+                    'super_admin_minus_admin' => $superAdmin->diff($admin)->values()->all(),
+                ];
+            })->all();
+
         $this->line(json_encode([
             'registered_count' => count($registered), 'referenced_count' => count($references),
             'registered_permissions' => $registered,
@@ -68,6 +98,8 @@ class AuditPermissions extends Command
             'missing' => array_intersect_key($references, array_flip($missing)),
             'registered_without_literal_check' => array_values(array_diff($registered, array_keys($references))),
             'legacy_any_grant_rules' => LegacyPermissionAliases::MAP,
+            'administrator_role_pairs' => $pairs,
+            'staff_pos_access' => $staff ? $this->staffPosAccess($staff) : null,
             'super_admin_roles' => Role::query()->where('name', 'Super Admin')->where('guard_name', 'web')->withCount('permissions')->get()
                 ->map(fn (Role $role) => ['id' => $role->id, 'company_id' => $role->company_id, 'permissions_count' => $role->permissions_count,
                     'cancellation_assigned' => $role->checkPermissionTo('sales.cancel'), 'role_management_assigned' => $role->checkPermissionTo('roles.manage')])->all(),
@@ -93,11 +125,36 @@ class AuditPermissions extends Command
                 'last_administrator' => 'Role saves cannot remove role-management access from every active company administrator',
                 'console_recovery' => 'php artisan roles:recover-admin COMPANY_ID USER_ID --force; grants only direct roles.manage to an active existing company Super Admin',
                 'data_scope_exceptions' => 'Super Admin remains company-wide for branch visibility. Explicit platform is_system_owner scope and customer-portal settings access remain; they never authorize sales cancellation.',
-                'seeders' => 'Initialize new templates/users only; preserve existing grants, assignments and passwords',
+                'seeders' => 'Initialize new templates and add missing Admin grants to the matching Super Admin template; preserve assignments and passwords',
             ],
             'notes' => ['Read-only; dynamic permission expressions require manual review.', 'print receipt is retained historically but excluded from the role catalog.', 'Manufacturing permissions are offered only when the company capability is enabled.', 'Super Admin has no blanket Gate bypass. Direct user grants and legacy aliases remain effective independently of role grants.'],
         ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
 
-        return $missing ? self::FAILURE : self::SUCCESS;
+        return $missing || collect($pairs)->contains(fn (array $pair) => $pair['admin_minus_super_admin'] !== [])
+            ? self::FAILURE : self::SUCCESS;
+    }
+
+    private function staffPosAccess(User $staff): array
+    {
+        $defaultBranch = $staff->company_id ? InventorySettings::branchId($staff) : null;
+        $locations = $staff->company_id ? BranchAccess::branches($staff)->orderBy('id')->pluck('id')
+            ->mapWithKeys(fn ($branch) => [$branch => InventorySettings::posSaleLocations($staff, (int) $branch)->pluck('id')->all()])
+            ->all() : [];
+
+        return [
+            'user_id' => $staff->id, 'company_id' => $staff->company_id,
+            'status' => $staff->status, 'assigned_branch_id' => $staff->branch_id,
+            'system_owner' => $staff->is_system_owner,
+            'roles' => $staff->roles->map->only(['id', 'name', 'guard_name', 'company_id'])->all(),
+            'direct_permissions' => $staff->getDirectPermissions()->pluck('name')->sort()->values()->all(),
+            'effective_permissions' => $staff->getAllPermissions()->pluck('name')->unique()->sort()->values()->all(),
+            'sales_grants' => collect(['sales.create', 'create sales', 'access pos'])
+                ->mapWithKeys(fn (string $name) => [$name => $staff->checkPermissionTo($name, 'web')])->all(),
+            'pos_route_and_menu_ability' => $staff->canAccessPos(),
+            'email_verification_required' => $staff instanceof MustVerifyEmail,
+            'email_verified' => $staff->email_verified_at !== null,
+            'default_pos_branch_id' => $defaultBranch,
+            'selling_location_ids_by_branch' => $locations,
+        ];
     }
 }
