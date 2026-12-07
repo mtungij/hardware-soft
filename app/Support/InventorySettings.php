@@ -114,7 +114,6 @@ class InventorySettings
 
             $hasExplicitAssignments = $user->stockLocations()
                 ->where('stock_locations.company_id', $user->company_id)
-                ->wherePivot('company_id', $user->company_id)
                 ->where('stock_locations.branch_id', $branchId)
                 ->exists();
 
@@ -193,12 +192,22 @@ class InventorySettings
         return self::matchesSaleAccess($user, $location, self::saleAssignments($user));
     }
 
-    private static function saleAssignments(?User $user): array
+    public static function saleAssignments(?User $user): array
     {
-        return $user && ! $user->hasRole('Super Admin', 'web')
-            ? $user->stockLocations()->where('stock_locations.company_id', $user->company_id)
-                ->wherePivot('company_id', $user->company_id)->pluck('user_stock_locations.can_sell', 'stock_locations.id')->all()
-            : [];
+        if (! $user?->company_id || $user->hasRole('Super Admin', 'web')) {
+            return [];
+        }
+
+        // Older assignments lack a company on the pivot. The user relation and
+        // the location's actual company still establish ownership. Conflicting
+        // pivot companies count as explicit denials and cannot trigger fallback.
+        return $user->stockLocations()->withoutGlobalScopes()
+            ->where('stock_locations.company_id', $user->company_id)
+            ->when(BranchAccess::restricted($user), fn ($query) => $query->where('stock_locations.branch_id', $user->branch_id))
+            ->get(['stock_locations.id'])->mapWithKeys(fn (StockLocation $location) => [
+                $location->id => ($location->pivot->company_id === null || (int) $location->pivot->company_id === (int) $user->company_id)
+                    && (bool) $location->pivot->can_sell,
+            ])->all();
     }
 
     private static function matchesSaleAccess(?User $user, StockLocation $location, array $assignments): bool

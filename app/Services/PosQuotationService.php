@@ -48,9 +48,9 @@ class PosQuotationService
     public function permittedLocations(User $user): Builder
     {
         $locations = StockLocation::withoutGlobalScopes()->where('company_id', $user->company_id);
-        $assignments = $user->stockLocations()->withoutGlobalScopes()->wherePivot('company_id', $user->company_id);
-        if (! $user->hasRole('Super Admin', 'web') && (clone $assignments)->exists()) {
-            return $locations->whereIn('id', $assignments->wherePivot('can_sell', true)->pluck('stock_locations.id'));
+        $assignments = InventorySettings::saleAssignments($user);
+        if ($assignments !== []) {
+            return $locations->whereIntegerInRaw('id', array_keys(array_filter($assignments)));
         }
 
         $types = $user->allowedSalesLocationTypes();

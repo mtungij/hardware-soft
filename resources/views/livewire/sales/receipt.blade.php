@@ -24,8 +24,11 @@ mount(function (Sale $sale) {
         'company',
         'createdBy',
         'soldBy',
+        'items' => fn ($items) => $items->withHistoricalProductName(),
         'items.product.sellingUnit',
         'items.product.unit',
+        'items.product.size',
+        'items.productSize',
         'items.sellingUnit',
         'items.stockLocation',
         'checkoutPayments',
@@ -85,7 +88,7 @@ mount(function (Sale $sale) {
                         : null);
             @endphp
             <x-receipt.item
-                :name="trim(($item->product?->displayName() ?? '').' '.$item->sizeLabel())"
+                :name="$item->productDisplayNameWithSize()"
                 :quantity="\App\Support\NumberFormatter::quantity($item->quantity)"
                 :unit="$sellingUnit"
                 :unit-price="\App\Support\NumberFormatter::money($item->unit_price)"

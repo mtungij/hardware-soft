@@ -10,7 +10,9 @@ use App\Models\StockLocation;
 use App\Models\User;
 use App\Support\AuthorizationScope;
 use App\Support\InventorySettings;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Facades\DB;
 
 use function Livewire\Volt\layout;
 use function Livewire\Volt\mount;
@@ -89,7 +91,7 @@ mount(function () {
 
         $itemQuery = function () use ($search, $sale_type, $stock_location_id, $customer_id, $product_id, $category_id, $cashier_id, $branch_id, $payment_method, $date_from, $date_to, $assignedLocationIds) {
             return SaleItem::query()
-                ->with(['sale.customer', 'sale.soldBy', 'sale.createdBy', 'sale.payments', 'sale.branch', 'product.unit', 'product.category', 'product.size', 'sellingUnit', 'stockLocation'])
+                ->with(['sale.customer', 'sale.soldBy', 'sale.createdBy', 'sale.payments', 'sale.branch', 'product.unit', 'product.category', 'product.size', 'productSize', 'sellingUnit', 'stockLocation'])
                 ->whereHas('sale', function ($query) use ($customer_id, $cashier_id, $branch_id, $payment_method, $date_from, $date_to) {
                     AuthorizationScope::sales($query, auth()->user())
                         ->where('status', 'completed')
@@ -100,10 +102,10 @@ mount(function () {
                         ->when($date_from, fn ($q) => $q->whereDate('sale_date', '>=', $date_from))
                         ->when($date_to, fn ($q) => $q->whereDate('sale_date', '<=', $date_to));
                 })
-                ->when($sale_type, fn ($query) => $query->where('sale_type', $sale_type))
-                ->when($assignedLocationIds !== null, fn ($query) => $query->whereIn('stock_location_id', $assignedLocationIds))
-                ->when($stock_location_id, fn ($query) => $query->where('stock_location_id', $stock_location_id))
-                ->when($product_id, fn ($query) => $query->where('product_id', $product_id))
+                ->when($sale_type, fn ($query) => $query->where('sale_items.sale_type', $sale_type))
+                ->when($assignedLocationIds !== null, fn ($query) => $query->whereIn('sale_items.stock_location_id', $assignedLocationIds))
+                ->when($stock_location_id, fn ($query) => $query->where('sale_items.stock_location_id', $stock_location_id))
+                ->when($product_id, fn ($query) => $query->where('sale_items.product_id', $product_id))
                 ->when($category_id, fn ($query) => $query->whereHas('product', fn ($productQuery) => $productQuery->where('category_id', $category_id)))
                 ->when($search, fn ($query) => $query->where(fn ($nested) => $nested
                     ->whereHas('product', fn ($productQuery) => $productQuery->where('name', 'like', "%{$search}%")->orWhere('sku', 'like', "%{$search}%"))
@@ -200,41 +202,66 @@ mount(function () {
 
     @if ($isItemView)
         @php
-            $summaryItems = $itemQuery()->get();
-            $invoiceRows = $summaryItems
-                ->groupBy('sale_id')
-                ->map(function ($items) use ($lineCost, $lineProfit, $customerLabel, $cashierLabel, $paymentLabel, $saleTypeLabel) {
-                    $sale = $items->first()->sale;
-                    $saleTypes = $items->pluck('sale_type')->filter()->unique()->values();
-                    $stockSources = $items->map(fn ($item) => $item->sold_from_label ?: ($item->stockLocation ? InventorySettings::stockLocationLabel($item->stockLocation) : '-'))->filter()->unique()->values();
-                    $paymentMethods = $sale?->payments?->map(fn ($payment) => $payment->paymentMethodLabel())->filter()->unique()->values() ?? collect();
+            if ($view === 'items') {
+                $matched = $itemQuery();
+                $matchedItems = (clone $matched)->select('sale_items.sale_id', 'sale_items.quantity', 'sale_items.line_total');
+                if ($canViewProfit) {
+                    $matchedItems->selectRaw('CASE WHEN sale_items.base_unit_cost IS NOT NULL THEN sale_items.base_quantity * sale_items.base_unit_cost ELSE sale_items.quantity * sale_items.unit_cost END AS item_cost');
+                }
+                $totals = DB::query()->fromSub($matchedItems->toBase(), 'matched_items')
+                    ->join('sales as matched_sales', 'matched_sales.id', '=', 'matched_items.sale_id')
+                    ->selectRaw('SUM(matched_items.line_total) AS sales, SUM(matched_items.quantity) AS quantity, COUNT(DISTINCT matched_items.sale_id) AS invoices, COUNT(DISTINCT matched_sales.customer_id) + COALESCE(MAX(CASE WHEN matched_sales.customer_id IS NULL THEN 1 ELSE 0 END), 0) AS customers')
+                    ->when($canViewProfit, fn ($query) => $query->selectRaw('SUM(matched_items.item_cost) AS cost, SUM(matched_items.line_total - matched_items.item_cost) AS profit'))
+                    ->first();
+                $itemRows = $matched->select('sale_items.*')->withHistoricalProductName()
+                    ->join('sales as sort_sale', 'sort_sale.id', '=', 'sale_items.sale_id')
+                    ->orderByDesc('sort_sale.created_at')->orderBy('sale_items.id')
+                    ->paginate(25)->withQueryString();
+            } else {
+                $summaryItems = $itemQuery()->get();
+                $invoiceRows = $summaryItems
+                    ->groupBy('sale_id')
+                    ->map(function ($items) use ($lineCost, $lineProfit, $customerLabel, $cashierLabel, $paymentLabel, $saleTypeLabel) {
+                        $sale = $items->first()->sale;
+                        $saleTypes = $items->pluck('sale_type')->filter()->unique()->values();
+                        $stockSources = $items->map(fn ($item) => $item->sold_from_label ?: ($item->stockLocation ? InventorySettings::stockLocationLabel($item->stockLocation) : '-'))->filter()->unique()->values();
+                        $paymentMethods = $sale?->payments?->map(fn ($payment) => $payment->paymentMethodLabel())->filter()->unique()->values() ?? collect();
 
-                    return [
-                        'sale' => $sale,
-                        'items' => $items->values(),
-                        'customer' => $customerLabel($sale?->customer),
-                        'cashier' => $cashierLabel($sale),
-                        'total_quantity' => $items->sum('quantity'),
-                        'cost' => $items->sum(fn ($item) => $lineCost($item)),
-                        'sales' => (float) $items->sum('line_total'),
-                        'profit' => (float) $items->sum(fn ($item) => $lineProfit($item)),
-                        'sale_type' => $saleTypes->count() > 1 ? __('messages.sales_items.mixed') : $saleTypeLabel((string) ($saleTypes->first() ?: 'retail')),
-                        'payment_method' => $paymentMethods->isEmpty() ? (($sale?->balance_amount ?? 0) > 0 ? __('payments.credit') : '-') : $paymentMethods->map($paymentLabel)->join(', '),
-                        'stock_source' => $stockSources->count() > 1 ? __('messages.sales_items.mixed_locations') : (string) ($stockSources->first() ?: '-'),
-                    ];
-                })
-                ->sortByDesc(fn ($row) => $row['sale']?->created_at)
-                ->values();
-            $filteredSaleIds = $invoiceRows->pluck('sale.id')->filter()->unique()->values();
+                        return [
+                            'sale' => $sale,
+                            'items' => $items->values(),
+                            'customer' => $customerLabel($sale?->customer),
+                            'cashier' => $cashierLabel($sale),
+                            'total_quantity' => $items->sum('quantity'),
+                            'cost' => $items->sum(fn ($item) => $lineCost($item)),
+                            'sales' => (float) $items->sum('line_total'),
+                            'profit' => (float) $items->sum(fn ($item) => $lineProfit($item)),
+                            'sale_type' => $saleTypes->count() > 1 ? __('messages.sales_items.mixed') : $saleTypeLabel((string) ($saleTypes->first() ?: 'retail')),
+                            'payment_method' => $paymentMethods->isEmpty() ? (($sale?->balance_amount ?? 0) > 0 ? __('payments.credit') : '-') : $paymentMethods->map($paymentLabel)->join(', '),
+                            'stock_source' => $stockSources->count() > 1 ? __('messages.sales_items.mixed_locations') : (string) ($stockSources->first() ?: '-'),
+                        ];
+                    })
+                    ->sortByDesc(fn ($row) => $row['sale']?->created_at)
+                    ->values();
+                $totals = (object) [
+                    'sales' => $invoiceRows->sum('sales'),
+                    'cost' => $invoiceRows->sum('cost'),
+                    'profit' => $invoiceRows->sum('profit'),
+                    'invoices' => $invoiceRows->count(),
+                    'customers' => $invoiceRows->pluck('sale.customer_id')->filter()->unique()->count()
+                        + ($invoiceRows->contains(fn ($row) => blank($row['sale']?->customer_id)) ? 1 : 0),
+                    'quantity' => $invoiceRows->sum('total_quantity'),
+                ];
+            }
             $summary = [
-                ['key' => 'total-sales', 'label' => $t('total_sales'), 'value' => $money($invoiceRows->sum('sales')), 'tone' => 'text-emerald-600'],
+                ['key' => 'total-sales', 'label' => $t('total_sales'), 'value' => $money($totals->sales ?? 0), 'tone' => 'text-emerald-600'],
                 ...($canViewProfit ? [
-                    ['key' => 'total-cost', 'label' => $t('total_cost'), 'value' => $money($invoiceRows->sum('cost')), 'tone' => 'text-red-600'],
-                    ['key' => 'total-profit', 'label' => $t('total_profit'), 'value' => $money($invoiceRows->sum('profit')), 'tone' => 'text-cyan-600'],
+                    ['key' => 'total-cost', 'label' => $t('total_cost'), 'value' => $money($totals->cost ?? 0), 'tone' => 'text-red-600'],
+                    ['key' => 'total-profit', 'label' => $t('total_profit'), 'value' => $money($totals->profit ?? 0), 'tone' => 'text-cyan-600'],
                 ] : []),
-                ['key' => 'total-invoices', 'label' => $t('total_invoices'), 'value' => number_format($invoiceRows->count()), 'tone' => 'text-navy-900 dark:text-white'],
-                ['key' => 'total-customers', 'label' => $t('total_customers'), 'value' => number_format($invoiceRows->pluck('sale.customer_id')->filter()->unique()->count() + ($invoiceRows->contains(fn ($row) => blank($row['sale']?->customer_id)) ? 1 : 0)), 'tone' => 'text-navy-900 dark:text-white'],
-                ['key' => 'total-products-sold', 'label' => $t('total_products_sold'), 'value' => $quantity($invoiceRows->sum('total_quantity')), 'tone' => 'text-navy-900 dark:text-white'],
+                ['key' => 'total-invoices', 'label' => $t('total_invoices'), 'value' => number_format($totals->invoices), 'tone' => 'text-navy-900 dark:text-white'],
+                ['key' => 'total-customers', 'label' => $t('total_customers'), 'value' => number_format($totals->customers), 'tone' => 'text-navy-900 dark:text-white'],
+                ['key' => 'total-products-sold', 'label' => $t('total_products_sold'), 'value' => $quantity($totals->quantity ?? 0), 'tone' => 'text-navy-900 dark:text-white'],
             ];
         @endphp
 
@@ -248,10 +275,6 @@ mount(function () {
         </div>
 
         @if ($view === 'items')
-            @php
-                $page = LengthAwarePaginator::resolveCurrentPage();
-                $itemRows = new LengthAwarePaginator($summaryItems->sortByDesc(fn ($item) => $item->sale?->created_at)->forPage($page, 25)->values(), $summaryItems->count(), 25, $page, ['path' => request()->url(), 'query' => request()->query()]);
-            @endphp
             <x-card class="mt-6">
                 <div class="max-w-full overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900" data-item-report-scroll>
                     <table class="{{ $canViewProfit ? 'min-w-[1400px]' : 'min-w-[980px]' }} w-full divide-y divide-slate-200 text-sm dark:divide-slate-700" data-item-report-table>
@@ -284,7 +307,7 @@ mount(function () {
                         <tr class="align-top text-xs" data-sale-item-row="{{ $item->id }}">
                             <td class="w-[13%] whitespace-nowrap px-3 py-3"><p class="font-black">{{ $sale?->sale_number }}</p><p class="mt-1 text-slate-500">{{ __('sale_dates.recorded_at') }} {{ $sale?->created_at?->clone()->timezone(app(\App\Support\PosSaleDate::class)->timezone($sale->company_id))->format('d M Y H:i') }}</p></td>
                             <td class="w-[12%] px-3 py-3 font-semibold">{{ $customerLabel($sale?->customer) }}</td>
-                            <td class="w-[18%] px-3 py-3"><p class="font-black">{{ $item->productDisplayNameWithSize() }}</p><p class="mt-1 font-mono text-slate-500">{{ $item->product?->sku }}</p></td>
+                            <td class="w-[18%] px-3 py-3"><p class="font-black">{{ $item->productDisplayNameWithSize() }}</p><p class="mt-1 font-mono text-slate-500">{{ $item->historical_product_name !== null ? $item->product?->sku : null }}</p></td>
                             <td class="w-[8%] px-3 py-3 text-right font-bold">{{ $quantity($item->quantity) }}</td>
                             <td class="w-[7%] px-3 py-3">{{ $unit ?: '-' }}</td>
                             @if ($canViewProfit)
@@ -311,6 +334,7 @@ mount(function () {
             @php
                 $page = LengthAwarePaginator::resolveCurrentPage();
                 $invoices = new LengthAwarePaginator($invoiceRows->forPage($page, 15)->values(), $invoiceRows->count(), 15, $page, ['path' => request()->url(), 'query' => request()->query()]);
+                SaleItem::loadHistoricalProductNames(new Collection($invoices->getCollection()->flatMap(fn ($row) => $row['items'])->all()));
             @endphp
             <x-card class="mt-6" x-data="{ openInvoice: null, productInvoice: null }">
                 <x-table>
@@ -428,7 +452,7 @@ mount(function () {
                                                 @foreach ($row['items'] as $item)
                                                     <tr>
                                                         <td class="px-3 py-2 font-bold">{{ $item->productDisplayNameWithSize() }}</td>
-                                                        <td class="px-3 py-2 font-mono">{{ $item->product?->sku }}</td>
+                                                        <td class="px-3 py-2 font-mono">{{ $item->historical_product_name !== null ? $item->product?->sku : null }}</td>
                                                         <td class="px-3 py-2 text-right">{{ $quantity($item->quantity) }}</td>
                                                         <td class="px-3 py-2">{{ $item->selling_unit_code_snapshot ?: ($item->selling_unit_name_snapshot ?: $item->sellingUnit?->short_name) }}</td>
                                                         @if ($canViewProfit)
@@ -459,7 +483,7 @@ mount(function () {
             @php
                 $groupRows = match ($view) {
                     'product' => $summaryItems->groupBy('product_id')->map(fn ($items) => [
-                        'label' => $items->first()->product?->displayNameWithSize(),
+                        'item' => $items->first(),
                         'sub' => $items->first()->product?->sku,
                         'quantity' => $items->sum('quantity'),
                         'cost' => $items->sum(fn ($item) => $lineCost($item)),
@@ -501,12 +525,15 @@ mount(function () {
                 };
                 $page = LengthAwarePaginator::resolveCurrentPage();
                 $groups = new LengthAwarePaginator($groupRows->forPage($page, 25)->values(), $groupRows->count(), 25, $page, ['path' => request()->url(), 'query' => request()->query()]);
+                if ($view === 'product') {
+                    SaleItem::loadHistoricalProductNames(new Collection($groups->getCollection()->pluck('item')->all()));
+                }
             @endphp
             <x-card class="mt-6">
                 <x-table :headers="$canViewProfit ? [$t('group'), $t('total_quantity_sold'), $t('total_cost'), $t('total_sales'), $t('total_profit'), $t('retail_quantity'), $t('wholesale_quantity')] : [$t('group'), $t('total_quantity_sold'), $t('total_sales'), $t('retail_quantity'), $t('wholesale_quantity')]">
                     @forelse ($groups as $row)
                         <tr class="border-t border-slate-100 dark:border-slate-800">
-                            <td class="px-4 py-3"><p class="font-black">{{ $row['label'] }}</p><p class="text-xs text-slate-500">{{ $row['sub'] }}</p></td>
+                            <td class="px-4 py-3"><p class="font-black">{{ isset($row['item']) ? $row['item']->productDisplayNameWithSize() : $row['label'] }}</p><p class="text-xs text-slate-500">{{ ! isset($row['item']) || $row['item']->historical_product_name !== null ? $row['sub'] : '' }}</p></td>
                             <td class="px-4 py-3 text-right">{{ $quantity($row['quantity']) }}</td>
                             @if ($canViewProfit)
                                 <td class="px-4 py-3 text-right">{{ $money($row['cost']) }}</td>

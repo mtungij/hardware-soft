@@ -3,6 +3,7 @@
 namespace App\Support;
 
 use App\Models\Branch;
+use App\Models\Product;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
@@ -104,7 +105,9 @@ final class BranchAccess
             return $query;
         }
         if ($column = self::ownership($model)) {
-            return $query->where($prefix ? $prefix.$column : $model->qualifyColumn($column), $user->branch_id);
+            self::constrainBranch($query, $model, $user, $column, $prefix);
+
+            return $query;
         }
         if ($parent = self::PARENTS[class_basename($model)] ?? null) {
             return $query->whereHas($parent, fn ($parentQuery) => self::scopeAccessibleToUser($parentQuery, $user));
@@ -126,10 +129,26 @@ final class BranchAccess
             return;
         }
         if ($column = self::ownership($model)) {
-            $query->where($model->qualifyColumn($column), $user->branch_id);
+            self::constrainBranch($query, $model, $user, $column);
         } elseif ($parent = self::PARENTS[class_basename($model)] ?? null) {
             $query->whereHas($parent, fn ($parentQuery) => self::scopeAccessibleToUser($parentQuery, $user));
         }
+    }
+
+    private static function constrainBranch(Builder $query, Model $model, User $user, string $column, string $prefix = ''): void
+    {
+        $branch = $prefix ? $prefix.$column : $model->qualifyColumn($column);
+        if (! $model instanceof Product || ! $user->company_id) {
+            $query->where($branch, $user->branch_id);
+
+            return;
+        }
+
+        // Company-owned products can be shared across branches. Stock and
+        // selling locations retain their own branch and location constraints.
+        $company = $prefix ? $prefix.'company_id' : $model->qualifyColumn('company_id');
+        $query->where(fn (Builder $product) => $product->where($branch, $user->branch_id)
+            ->orWhere(fn (Builder $shared) => $shared->whereNull($branch)->where($company, $user->company_id)));
     }
 
     public static function validateWrite(Model $model): void
