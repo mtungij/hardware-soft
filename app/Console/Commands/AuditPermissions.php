@@ -110,7 +110,7 @@ class AuditPermissions extends Command
                 ->join('users', 'users.id', '=', 'grants.model_id')->where('grants.model_type', (new User)->getMorphClass())
                 ->where('permissions.guard_name', 'web')->where('permissions.name', 'sales.cancel')->select('users.id as user_id', 'users.company_id')->get()->all(),
             'sales_authorization' => [
-                'view_and_receipts' => 'sales.view plus company/branch/sale scope; no print receipt requirement',
+                'view_and_receipts' => 'Sale access requires sales.view and company/branch/sale scope. Historical receipts also require print receipt. Checkout receipts require the matching session grant.',
                 'pos_and_create' => 'sales.create (legacy create sales/access pos grants remain explicit aliases)',
                 'cancel' => 'sales.cancel AND sales.view AND accessible completed sale; no Super Admin or edit sales bypass',
                 'payments' => 'sales.edit OR receive sale payments, plus sale access and transactional balance checks',
@@ -127,7 +127,7 @@ class AuditPermissions extends Command
                 'data_scope_exceptions' => 'Super Admin remains company-wide for branch visibility. Explicit platform is_system_owner scope and customer-portal settings access remain; they never authorize sales cancellation.',
                 'seeders' => 'Initialize new templates and add missing Admin grants to the matching Super Admin template; preserve assignments and passwords',
             ],
-            'notes' => ['Read-only; dynamic permission expressions require manual review.', 'print receipt is retained historically but excluded from the role catalog.', 'Manufacturing permissions are offered only when the company capability is enabled.', 'Super Admin has no blanket Gate bypass. Direct user grants and legacy aliases remain effective independently of role grants.'],
+            'notes' => ['Read-only; dynamic permission expressions require manual review.', 'Sales View in the role editor manages the sales.view ability while preserving legacy view sales grants for other abilities.', 'Manufacturing permissions are offered only when the company capability is enabled.', 'Super Admin has no blanket Gate bypass. Direct user grants stay independent of role grants.'],
         ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
 
         return $missing || collect($pairs)->contains(fn (array $pair) => $pair['admin_minus_super_admin'] !== [])

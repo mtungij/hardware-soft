@@ -12,6 +12,7 @@ use App\Models\ProductionCuringRelease;
 use App\Models\ProductionOrder;
 use App\Models\Purchase;
 use App\Models\Sale;
+use App\Models\User;
 use App\Observers\CustomerPaymentWhatsAppObserver;
 use App\Observers\OperationalWhatsAppObserver;
 use App\Observers\ProductionOrderWhatsAppObserver;
@@ -60,6 +61,13 @@ class AppServiceProvider extends ServiceProvider
         ProductionCuringAction::observe(OperationalWhatsAppObserver::class);
 
         Gate::before(function ($user, string $ability) {
+            if (! $user instanceof User) {
+                return null;
+            }
+            if ($ability === 'sales.view') {
+                return $user->hasLegacySalesView() ? true : null;
+            }
+
             $legacyAliases = LegacyPermissionAliases::MAP;
 
             if (isset($legacyAliases[$ability]) && $user->hasAnyPermission($legacyAliases[$ability])) {

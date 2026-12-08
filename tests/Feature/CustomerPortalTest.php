@@ -3,8 +3,13 @@
 use App\Models\Branch;
 use App\Models\Customer;
 use App\Models\CustomerAccount;
+use App\Models\Sale;
 use App\Models\User;
+use App\Support\SaleReceiptAccess;
 use Database\Seeders\DatabaseSeeder;
+use Illuminate\Support\Facades\Auth;
+use Livewire\Volt\Volt;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 
 beforeEach(function () {
     $this->seed(DatabaseSeeder::class);
@@ -52,6 +57,20 @@ test('active customer can access portal pages', function () {
     $this->actingAs($account, 'customer')->get('/customer/receipts')->assertOk()->assertSeeVolt('customer.receipts.index');
     $this->actingAs($account, 'customer')->get('/customer/deposits')->assertOk()->assertSeeVolt('customer.deposits.index');
     $this->actingAs($account, 'customer')->get('/customer/statement')->assertOk()->assertSeeVolt('customer.statement');
+});
+
+test('customer sign-in and a cold portal session never grant staff sales access', function () {
+    $account = portalCustomerAccount();
+    expect(Auth::guard('customer')->hasUser())->toBeFalse();
+    Volt::test('customer.auth.login')->set('phone', '0700 000 001')->set('password', 'password')
+        ->call('login')->assertHasNoErrors();
+    $this->assertAuthenticatedAs($account, 'customer');
+    Auth::guard('customer')->forgetUser();
+    $this->get('/customer/dashboard')->assertOk();
+    foreach (['/sales', '/sales-orders', '/pos'] as $path) {
+        expect($this->get($path)->status())->toBeIn([302, 403]);
+    }
+    expect(fn () => SaleReceiptAccess::authorize($account, new Sale))->toThrow(HttpException::class);
 });
 
 test('pending customer is limited to pending page', function () {

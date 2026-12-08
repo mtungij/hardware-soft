@@ -226,11 +226,13 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Route::get('sales-orders/{order}', [\App\Http\Controllers\SalesOrderController::class, 'show'])->whereNumber('order')->name('sales-orders.show');
     Route::get('sales-orders/{order}/print', [\App\Http\Controllers\SalesOrderController::class, 'print'])->whereNumber('order')->name('sales-orders.print');
     Route::post('sales-orders/{order}/cancel', [\App\Http\Controllers\SalesOrderController::class, 'cancel'])->whereNumber('order')->name('sales-orders.cancel');
-    Route::delete('sales-orders/{order}', [\App\Http\Controllers\SalesOrderController::class, 'destroy'])->whereNumber('order')->name('sales-orders.destroy');
+    Route::delete('sales-orders/{order}', [\App\Http\Controllers\SalesOrderController::class, 'destroy'])->whereNumber('order')->middleware('can:sales_orders.delete')->name('sales-orders.destroy');
     Volt::route('sales', 'sales.index')->middleware('can:sales.view')->name('sales.index');
     Volt::route('sales/{sale}', 'sales.show')->middleware('can:sales.view')->name('sales.show');
-    Volt::route('sales/{sale}/receipt', 'sales.receipt')->middleware('can:sales.view')->name('sales.receipt');
-    Route::get('sales/{sale}/receipt/complete', CompletePosReceiptController::class)->middleware('can:sales.view')->name('sales.receipt.complete');
+    Volt::route('sales/{sale}/receipt', 'sales.receipt')->middleware(['can:sales.view', 'can:print receipt'])->name('sales.receipt');
+    Route::get('sales/{sale}/receipt/complete', CompletePosReceiptController::class)->middleware(['can:sales.view', 'can:print receipt'])->name('sales.receipt.complete');
+    Volt::route('sales/{sale}/checkout-receipt', 'sales.receipt')->middleware('can:sales.create')->name('sales.receipt.checkout');
+    Route::get('sales/{sale}/checkout-receipt/complete', CompletePosReceiptController::class)->middleware('can:sales.create')->name('sales.receipt.checkout.complete');
     Route::get('customer-payments/{payment}/receipt', \App\Http\Controllers\CustomerPaymentReceiptController::class)
         ->whereNumber('payment')->name('customer-payments.receipt');
     Volt::route('sales/{sale}/payments', 'sales.payments')->middleware('can:sales.view')->name('sales.payments');

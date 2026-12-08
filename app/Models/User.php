@@ -51,6 +51,25 @@ class User extends Authenticatable
         return $admin ? $assigned->merge($admin->permissions->where('guard_name', $guard))->unique('id')->sort()->values() : $assigned;
     }
 
+    public function hasLegacySalesView(): bool
+    {
+        if (! $this->checkPermissionTo('view sales', 'web')) {
+            return false;
+        }
+
+        if ($this->getDirectPermissions()->contains(fn (Permission $permission) => $permission->name === 'view sales' && $permission->guard_name === 'web')) {
+            return true;
+        }
+
+        $roles = $this->roles->where('guard_name', 'web')
+            ->filter(fn (Role $role) => $role->company_id === null || (int) $role->company_id === (int) $this->company_id);
+        if ($admin = $this->correspondingAdminRole('web')) {
+            $roles = $roles->merge([$admin]);
+        }
+
+        return $roles->loadMissing('permissions')->contains(fn (Role $role) => ! $role->legacy_sales_view_disabled && $role->checkPermissionTo('view sales', 'web'));
+    }
+
     private function correspondingAdminRole(string $guard): ?Role
     {
         if (! $this->company_id || ! $this->hasRole('Super Admin', $guard)

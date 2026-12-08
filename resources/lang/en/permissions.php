@@ -195,7 +195,7 @@ return [
     'p_ccfe43cd7d16' => 'Manage user stock locations',
     'p_3694deab7ebe' => 'Pay suppliers',
     'p_c2b80354d71d' => 'Post goods receipts',
-    'p_c25d3f33ffe0' => 'Print receipt',
+    'p_c25d3f33ffe0' => 'Print Receipt',
     'p_f0e615838937' => 'Print reports',
     'p_68f32a64bb69' => 'Approve qc',
     'p_924158955161' => 'Approve quality',

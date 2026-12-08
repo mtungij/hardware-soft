@@ -8,6 +8,7 @@ use App\Models\User;
 use App\Services\CompanyRoleService;
 use App\Support\ManufacturingRoleAccess;
 use App\Support\RolePermissionCatalog;
+use App\Support\SalesOrderPermissions;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -44,7 +45,48 @@ test('role editor shows all web permissions by module with existing selections',
         ->assertSee('Custom New Capability')->assertDontSee('api.only');
     expect(RolePermissionCatalog::module('reports.sales'))->toBe('Reports')
         ->and(RolePermissionCatalog::module('sales.discount'))->toBe('Sales / POS')
-        ->and(RolePermissionCatalog::groups()->flatten()->count())->toBe(Permission::where('guard_name', 'web')->where('name', '!=', 'print receipt')->where('name', 'not like', 'production.%')->count());
+        ->and(RolePermissionCatalog::groups()->flatten()->count())->toBe(Permission::where('guard_name', 'web')->where('name', '!=', 'view sales')->where('name', 'not like', 'production.%')->count());
+});
+
+test('the Sales and POS group shows one Sales View control and localized receipt and order permissions', function () {
+    Permission::findOrCreate('view sales', 'web');
+    Permission::findOrCreate('print receipt', 'web');
+    $sales = RolePermissionCatalog::groups()['Sales / POS']->pluck('name')->all();
+    expect($sales)->toContain('sales.view', 'sales.create', 'print receipt', ...SalesOrderPermissions::DEFAULTS)
+        ->not->toContain('view sales', 'reports.sales');
+
+    foreach (['en' => 'Print Receipt', 'sw' => 'Chapisha Risiti'] as $locale => $label) {
+        $this->withSession(['staff_locale' => $locale])->get('/roles')->assertOk()
+            ->assertSeeHtml('value="print receipt"')->assertSee($label)
+            ->assertSeeHtml('value="sales.view"')->assertDontSeeHtml('value="view sales"');
+    }
+});
+
+test('the Sales View checkbox preserves the legacy grant and its other abilities while applying tenant-local changes', function () {
+    Permission::findOrCreate('view sales', 'web');
+    $this->template->givePermissionTo('view sales');
+    $this->template->givePermissionTo('custom.new_capability');
+    $component = Volt::test('roles.index')->call('editRole', $this->template->id);
+    $selection = $component->get('permissions');
+    expect($selection)->toContain('sales.view', 'custom.new_capability')->not->toContain('view sales');
+    $component->call('save')->assertHasNoErrors();
+    $local = Role::namedForCompany('Cashier', $this->company->id);
+    expect($local->hasPermissionTo('view sales'))->toBeTrue()
+        ->and($local->hasPermissionTo('sales.view'))->toBeFalse()
+        ->and($this->cashier->fresh()->can('sales.view'))->toBeTrue();
+
+    $component->call('editRole', $local->id)->set('permissions', array_values(array_diff($selection, ['sales.view'])))
+        ->call('save')->assertHasNoErrors();
+    expect($local->fresh()->hasPermissionTo('view sales'))->toBeTrue()
+        ->and($local->fresh()->hasPermissionTo('custom.new_capability'))->toBeTrue()
+        ->and($this->cashier->fresh()->can('sales.view'))->toBeFalse()
+        ->and($this->cashier->fresh()->can('reports.sales'))->toBeTrue()
+        ->and($this->cashier->fresh()->can('dashboard.sales_summary'))->toBeTrue()
+        ->and($this->otherCashier->fresh()->can('sales.view'))->toBeTrue()
+        ->and($this->template->fresh()->hasPermissionTo('view sales'))->toBeTrue();
+
+    $component->call('editRole', $local->id)->set('permissions', $selection)->call('save')->assertHasNoErrors();
+    expect($this->cashier->fresh()->can('sales.view'))->toBeTrue();
 });
 
 test('granting and revoking role permissions preserves other permissions and other companies', function () {

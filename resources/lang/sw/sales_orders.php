@@ -39,5 +39,5 @@ return [
     'legacy_credit_mismatch' => 'Kiasi cha mkopo lazima kilingane na deni lililobaki.',
     'insufficient_payment' => 'Weka malipo ya kutosha au chagua Mkopo — Deni Lililobaki.',
     'checkout_breakdown' => 'Hali ya malipo wakati wa mauzo', 'collections_by_method' => 'Malipo ya mauzo haya kwa kila njia',
-    'permissions' => ['view' => 'Angalia oda za mauzo', 'create' => 'Unda oda za mauzo', 'print' => 'Chapisha oda za mauzo', 'convert' => 'Geuza oda kuwa mauzo', 'cancel' => 'Ghairi oda za mauzo'],
+    'permissions' => ['view' => 'Angalia oda za mauzo', 'create' => 'Unda oda za mauzo', 'print' => 'Chapisha oda za mauzo', 'convert' => 'Geuza oda kuwa mauzo', 'cancel' => 'Ghairi oda za mauzo', 'delete' => 'Futa Oda za Mauzo'],
 ];

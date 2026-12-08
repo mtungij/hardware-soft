@@ -30,7 +30,7 @@ class SalesOrderService
 
     public function find(User $user, int $id, string $permission, bool $lock = false): SalesOrder
     {
-        abort_unless($user->can($permission), 403);
+        abort_unless($user->can($permission) && ($permission !== 'sales_orders.convert' || $user->can('sales.create')), 403);
 
         return $this->visible($user)->when($lock, fn ($query) => $query->lockForUpdate())->findOrFail($id);
     }
@@ -166,7 +166,7 @@ class SalesOrderService
     {
         DB::transaction(function () use ($user, $id) {
             // Conversion acquires the same order lock before posting a sale.
-            $order = $this->find($user, $id, 'sales_orders.view', lock: true);
+            $order = $this->find($user, $id, 'sales_orders.delete', lock: true);
             abort_unless($user->canAccessBranch($order->branch_id), 403);
 
             if ($order->status !== 'cancelled' || $order->sale()->withoutGlobalScopes()->lockForUpdate()->first(['id'])) {

@@ -3,6 +3,7 @@
 use App\Models\Branch;
 use App\Models\Company;
 use App\Models\Product;
+use App\Models\Role;
 use App\Models\Sale;
 use App\Models\Setting;
 use App\Models\StockLocation;
@@ -14,6 +15,7 @@ use Database\Seeders\DatabaseSeeder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Livewire\Volt\Volt;
+use Spatie\Permission\Models\Permission;
 
 beforeEach(function () {
     $this->seed(DatabaseSeeder::class);
@@ -33,7 +35,7 @@ test('Pos successful checkout creates one sale clears cart and redirects to rece
     $sale = Sale::query()->where('idempotency_key', $submissionToken)->firstOrFail();
 
     $component
-        ->assertRedirect(route('sales.receipt', $sale))
+        ->assertRedirect(route('sales.receipt.checkout', $sale))
         ->assertSet('cart', [])
         ->assertSet('customer_id', '')
         ->assertSet('payments.0.amount', '0')
@@ -41,8 +43,33 @@ test('Pos successful checkout creates one sale clears cart and redirects to rece
 
     expect(Sale::query()->where('idempotency_key', $submissionToken)->count())->toBe(1)
         ->and($component->get('submission_token'))->not->toBe($submissionToken);
-    $this->get(route('sales.receipt', $sale))->assertOk()->assertSee('data-paper-size="'.$width.'"', false);
+    $this->get(route('sales.receipt.checkout', $sale))->assertOk()->assertSee('data-paper-size="'.$width.'"', false);
 })->with(['58', '80']);
+
+test('checkout gives a seller without historical receipt access a temporary receipt for that sale only', function () {
+    $role = Role::create(['name' => 'Checkout only', 'company_id' => $this->admin->company_id, 'guard_name' => 'web']);
+    $role->givePermissionTo(Permission::findOrCreate('sales.create', 'web'));
+    $seller = User::factory()->create(['company_id' => $this->admin->company_id, 'branch_id' => $this->branch->id]);
+    $seller->assignRole($role);
+    $historical = posReceiptSale($this->location, $this->product, $this->branch, $this->admin);
+    $this->actingAs($seller);
+
+    $component = posReceiptComponent($this->location, $this->product);
+    $token = $component->get('submission_token');
+    $component->call('completeSale')->assertHasNoErrors();
+    $sale = Sale::where('idempotency_key', $token)->sole();
+    $component->assertRedirect(route('sales.receipt.checkout', $sale));
+    $this->get(route('sales.receipt', $sale))->assertForbidden();
+    $this->get(route('sales.receipt.checkout', $historical))->assertForbidden();
+    $this->get(route('sales.receipt.checkout', ['sale' => $sale, 'paper' => 'a4']))
+        ->assertOk()->assertSee($sale->sale_number)->assertSee('data-paper-size="a4"', false);
+    $this->travel(11)->minutes();
+    $this->get(route('sales.receipt.checkout', $sale))->assertForbidden();
+    $this->travelBack();
+    $this->actingAs($this->admin)->get(route('sales.receipt.checkout', $sale))->assertForbidden();
+    $this->actingAs($seller)->get(route('sales.receipt.checkout.complete', $sale))->assertRedirect(route('pos.index'));
+    $this->get(route('sales.receipt.checkout', $sale))->assertForbidden();
+});
 
 test('Pos failed checkout keeps cart and does not create or redirect to a receipt', function (bool $showReceipt) {
     Setting::query()->where('company_id', $this->admin->company_id)->firstOrFail()->update(['show_receipt_after_sale' => $showReceipt]);
@@ -245,13 +272,14 @@ test('disabled receipt preview clears POS and repeated requests preserve payment
 })->with(['58', '80']);
 
 test('POS reads its authenticated company preference freshly after checkout', function () {
+    Setting::query()->where('company_id', $this->admin->company_id)->firstOrFail()->update(['show_receipt_after_sale' => true]);
     $company = Company::create(['company_name' => 'Receipt preference other company', 'business_type' => 'hardware', 'phone' => '255700000001', 'whatsapp_number' => '255700000001']);
     DB::table('settings')->insert(['company_id' => $company->id, 'company_name' => $company->company_name, 'show_receipt_after_sale' => false, 'created_at' => now(), 'updated_at' => now()]);
     $component = posReceiptComponent($this->location, $this->product);
     $token = $component->get('submission_token');
     $component->call('completeSale')->assertHasNoErrors();
     $sale = Sale::where('idempotency_key', $token)->firstOrFail();
-    $component->assertRedirect(route('sales.receipt', $sale));
+    $component->assertRedirect(route('sales.receipt.checkout', $sale));
     $component = posReceiptComponent($this->location, $this->product);
     Setting::query()->where('company_id', $this->admin->company_id)->firstOrFail()->update(['show_receipt_after_sale' => false]);
     $component->call('completeSale')->assertHasNoErrors()->assertNoRedirect()->assertSet('cart', []);

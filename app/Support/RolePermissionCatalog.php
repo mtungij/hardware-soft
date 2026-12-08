@@ -2,6 +2,7 @@
 
 namespace App\Support;
 
+use App\Models\Role;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Lang;
 use Illuminate\Support\Str;
@@ -11,17 +12,26 @@ class RolePermissionCatalog
 {
     public static function groups(): Collection
     {
-        // Retain historical permission rows and grants; receipts inherit sale access.
-        return Permission::query()->where('guard_name', 'web')->where('name', '!=', 'print receipt')->orderBy('name')->get()
+        return Permission::query()->where('guard_name', 'web')->where('name', '!=', 'view sales')->orderBy('name')->get()
             ->reject(fn ($permission) => ! CompanyFeatures::manufacturingEnabled() && ManufacturingRoleAccess::permission($permission->name))
             ->groupBy(fn ($permission) => self::module($permission->name))->sortKeys();
+    }
+
+    public static function selection(Role $role): Collection
+    {
+        $grants = $role->permissions->pluck('name');
+
+        return $grants->reject(fn (string $name) => $name === 'view sales')
+            ->when($grants->contains('view sales') && ! $role->legacy_sales_view_disabled,
+                fn (Collection $names) => $names->push('sales.view'))
+            ->unique()->values();
     }
 
     public static function module(string $name): string
     {
         return match (true) {
             str_starts_with($name, 'production.') => 'Production',
-            str_starts_with($name, 'quotations.') => 'Sales / POS',
+            str_starts_with($name, 'quotations.'), str_starts_with($name, 'sales_orders.'), $name === 'print receipt' => 'Sales / POS',
             str_ends_with($name, ' expenses') => 'Expenses',
             str_contains($name, 'report'), str_contains($name, 'export'), str_contains($name, 'print') => 'Reports',
             str_contains($name, 'dashboard') => 'Dashboard',

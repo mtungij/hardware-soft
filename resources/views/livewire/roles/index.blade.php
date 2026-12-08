@@ -4,6 +4,7 @@ use App\Models\Role;
 use App\Services\CompanyRoleService;
 use App\Support\RolePermissionCatalog;
 use App\Support\ManufacturingRoleAccess;
+use App\Support\SalesOrderPermissions;
 use Spatie\Permission\PermissionRegistrar;
 use Illuminate\Validation\Rule;
 
@@ -19,7 +20,7 @@ hydrate(fn () => abort_unless(auth()->user()?->company_id && auth()->user()->can
 
 state([
     'name' => '',
-    'permissions' => [],
+    'permissions' => SalesOrderPermissions::DEFAULTS,
     'sales_scope' => 'branch',
     'stock_scope' => 'assigned_locations',
     'report_scope' => 'branch',
@@ -52,7 +53,9 @@ $editRole = function (int $roleId) {
 
     $this->role_id = $role->id;
     $this->name = $role->name;
-    $this->permissions = $role->permissions->pluck('name')->filter(fn ($name) => ManufacturingRoleAccess::enabled((int) auth()->user()->company_id) || ! ManufacturingRoleAccess::permission($name))->values()->all();
+    $this->permissions = RolePermissionCatalog::selection($role)
+        ->reject(fn ($name) => ! ManufacturingRoleAccess::enabled((int) auth()->user()->company_id)
+            && ManufacturingRoleAccess::permission($name))->values()->all();
     $this->sales_scope = $role->sales_scope ?: 'branch';
     $this->stock_scope = $role->stock_scope ?: 'assigned_locations';
     $this->report_scope = $role->report_scope ?: 'branch';
@@ -68,10 +71,9 @@ $save = function () {
         'sales_scope' => $validated['sales_scope'],
         'stock_scope' => $validated['stock_scope'],
         'report_scope' => $validated['report_scope'],
-    ], $validated['permissions']);
+    ], $validated['permissions'], manageSalesView: true);
 
     $this->reset(['role_id', 'name', 'permissions']);
-    $this->permissions = [];
     $this->sales_scope = 'branch';
     $this->stock_scope = 'assigned_locations';
     $this->report_scope = 'branch';
@@ -80,7 +82,6 @@ $save = function () {
 
 $clearForm = function () {
     $this->reset(['role_id', 'name', 'permissions']);
-    $this->permissions = [];
     $this->sales_scope = 'branch';
     $this->stock_scope = 'assigned_locations';
     $this->report_scope = 'branch';
@@ -174,8 +175,8 @@ $deleteRole = function (int $roleId) {
                         <td class="px-4 py-3">{{ $role->users_count }}</td>
                         <td class="px-4 py-3">
                             <div class="flex flex-wrap gap-1">
-                                @foreach ($role->permissions->take(8) as $permission)
-                                    <span class="rounded-full bg-slate-100 px-2 py-1 text-xs font-bold text-slate-600 dark:bg-white/10 dark:text-slate-300">{{ \App\Support\UiText::permission($permission->name) }}</span>
+                                @foreach (RolePermissionCatalog::selection($role)->take(8) as $permission)
+                                    <span class="rounded-full bg-slate-100 px-2 py-1 text-xs font-bold text-slate-600 dark:bg-white/10 dark:text-slate-300">{{ \App\Support\UiText::permission($permission) }}</span>
                                 @endforeach
                             </div>
                         </td>

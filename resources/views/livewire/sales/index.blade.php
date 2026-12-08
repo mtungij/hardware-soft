@@ -412,8 +412,10 @@ mount(function () {
                                                 <button type="button" class="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-black dark:border-slate-700">{{ $t('actions') }}</button>
                                             </x-slot:trigger>
                                             <x-slot:content>
-                                                <a href="{{ route('sales.receipt', $sale) }}" wire:navigate class="block px-4 py-2 text-sm hover:bg-slate-100 dark:hover:bg-white/10">{{ $t('view_receipt') }}</a>
-                                                <a href="{{ route('sales.receipt', $sale) }}" target="_blank" class="block px-4 py-2 text-sm hover:bg-slate-100 dark:hover:bg-white/10">{{ $t('print_receipt') }}</a>
+                                                @can('print receipt')
+                                                    <a href="{{ route('sales.receipt', $sale) }}" wire:navigate class="block px-4 py-2 text-sm hover:bg-slate-100 dark:hover:bg-white/10">{{ $t('view_receipt') }}</a>
+                                                    <a href="{{ route('sales.receipt', $sale) }}" target="_blank" class="block px-4 py-2 text-sm hover:bg-slate-100 dark:hover:bg-white/10">{{ $t('print_receipt') }}</a>
+                                                @endcan
                                                 @if ($canExportPdf)
                                                     <a href="{{ route('exports.download', ['export' => 'tables.sales-items', 'format' => 'pdf', 'search' => $sale?->sale_number]) }}" class="block px-4 py-2 text-sm hover:bg-slate-100 dark:hover:bg-white/10">{{ $t('download_pdf') }}</a>
                                                 @endif
@@ -604,7 +606,9 @@ mount(function () {
                         <td class="px-4 py-3 text-right">
                             <div class="flex flex-wrap justify-end gap-2">
                                 <a href="{{ route('sales.show', $sale) }}" wire:navigate class="text-sm font-bold text-navy-700 dark:text-white">{{ $t('view_action') }}</a>
-                                <a href="{{ route('sales.receipt', $sale) }}" wire:navigate class="text-sm font-bold text-build-orange">{{ $t('receipt') }}</a>
+                                @can('print receipt')
+                                    <a href="{{ route('sales.receipt', $sale) }}" wire:navigate class="text-sm font-bold text-build-orange">{{ $t('receipt') }}</a>
+                                @endcan
                                 @if ($sale->status === 'completed' && (float) $sale->balance_amount > 0 && (auth()->user()->can('sales.edit') || auth()->user()->can('receive sale payments')))
                                     <a href="{{ route('sales.payments', $sale) }}" wire:navigate class="text-sm font-bold text-emerald-700 dark:text-emerald-300">{{ $t('payment') }}</a>
                                 @endif

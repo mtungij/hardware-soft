@@ -67,7 +67,7 @@ function orderCheckout($test, SalesOrder $order, array $payments, ?string $key =
         sourceOrderId: $order->id, orderReview: $review ?? SalesOrderService::snapshotToken($current));
 }
 
-test('staff with order view access can soft delete an eligible cancelled order', function (string $role) {
+test('authorized administrators can soft delete an eligible cancelled order', function (string $role) {
     $key = (string) str()->uuid();
     $order = orderFixture($this, key: $key);
     $this->orders->cancel($this->staff, $order->id, 'Duplicate request');
@@ -80,7 +80,8 @@ test('staff with order view access can soft delete an eligible cancelled order',
         Role::create(['company_id' => $actor->company_id, 'name' => $role, 'guard_name' => 'web'])->givePermissionTo('sales_orders.view');
     }
     $actor->assignRole($role);
-    expect($actor->can('sales_orders.view'))->toBeTrue();
+    expect($actor->can('sales_orders.view'))->toBeTrue()
+        ->and($actor->can('sales_orders.delete'))->toBeTrue();
     if ($role === 'Order Observer') {
         expect($actor->can('sales_orders.cancel'))->toBeFalse()->and($actor->can('sales_orders.print'))->toBeFalse();
     }
@@ -105,7 +106,7 @@ test('staff with order view access can soft delete an eligible cancelled order',
     Volt::test('pos.index')->call('requestOrder', $order->id)->assertHasErrors('order')->assertSet('source_order_id', null);
     expect(fn () => orderFixture($this, key: $key))->toThrow(ValidationException::class);
     expect(orderFixture($this)->reference)->toBe(substr($order->reference, 0, -6).'000002');
-})->with(['Admin', 'Cashier', 'Order Observer']);
+})->with(['Admin', 'Super Admin']);
 
 test('only cancelled orders without linked sales or payments can be deleted', function () {
     $awaiting = orderFixture($this);
@@ -136,7 +137,7 @@ test('deleting a cancelled order respects permission company and branch boundari
     foreach ([[$company->id, null], [$this->staff->company_id, $branch->id]] as [$tenantId, $branchId]) {
         auth()->logout();
         $actor = User::factory()->create(['company_id' => $tenantId, 'branch_id' => $branchId, 'is_system_owner' => false]);
-        $actor->givePermissionTo('sales_orders.view');
+        $actor->givePermissionTo(['sales_orders.view', 'sales_orders.delete']);
         $this->actingAs($actor)->deleteJson(route('sales-orders.destroy', $order))->assertNotFound();
     }
     expect(SalesOrder::withoutGlobalScopes()->findOrFail($order->id)->deleted_at)->toBeNull();
@@ -517,3 +518,60 @@ test('an unregistered order converts through the existing walk-in and credit rul
         expect($sale->customer_id)->toBeNull();
     }
 })->with(['paid walk-in' => false, 'partial after registration' => true]);
+
+test('ordinary staff cannot delete cancelled orders without dedicated permission', function (string $role) {
+    $order = orderFixture($this);
+
+    $this->orders->cancel(
+        $this->staff,
+        $order->id,
+        'Duplicate request'
+    );
+
+    $actor = User::factory()->create([
+        'company_id' => $this->staff->company_id,
+        'branch_id' => $this->branch,
+        'is_system_owner' => false,
+    ]);
+
+    if ($role === 'Order Observer') {
+        Role::create([
+            'company_id' => $actor->company_id,
+            'name' => $role,
+            'guard_name' => 'web',
+        ])->givePermissionTo('sales_orders.view');
+    }
+
+    if ($role === 'Order Staff') {
+        Role::create([
+            'company_id' => $actor->company_id,
+            'name' => $role,
+            'guard_name' => 'web',
+        ])->givePermissionTo(
+            \App\Support\SalesOrderPermissions::DEFAULTS
+        );
+    }
+
+    $actor->assignRole($role);
+
+    expect($actor->fresh()->can('sales_orders.view'))
+        ->toBeTrue()
+        ->and($actor->fresh()->can('sales_orders.delete'))
+        ->toBeFalse();
+
+    $this->actingAs($actor)
+        ->get(route('sales-orders.index'))
+        ->assertOk()
+        ->assertSee($order->reference)
+        ->assertDontSee('data-testid="delete-sales-order"', false);
+
+    $this->deleteJson(route('sales-orders.destroy', $order))
+        ->assertForbidden();
+
+    expect(fn () => $this->orders->delete($actor, $order->id))
+        ->toThrow(\Symfony\Component\HttpKernel\Exception\HttpException::class);
+
+    expect($order->fresh()->trashed())->toBeFalse()
+        ->and($order->fresh()->deleted_by)->toBeNull();
+
+})->with(['Cashier', 'Manager', 'Order Observer', 'Order Staff']);

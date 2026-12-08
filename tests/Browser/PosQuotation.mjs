@@ -173,8 +173,58 @@ try {
         const sizes = [320, 375, 430, 768, 1024, 1280, 1920];
         const fits = () => evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1);
         const pdf = async filename => {
+            const thermal = await evaluate(() =>
+                window.hardexFitThermalPaper?.() ?? null
+            );
+
+            if (thermal) {
+                console.log(`Paper: ${thermal.paper}mm x ${thermal.height}mm, paginated=${thermal.paginated}`);
+            }
+
             const result = await send('Page.printToPDF', { printBackground: true, preferCSSPageSize: true });
             writeFileSync(resolve(output, filename), Buffer.from(result.data, 'base64'));
+
+            if (thermal) {
+                const info = execFileSync(
+                    'pdfinfo',
+                    [resolve(output, filename)],
+                    { encoding: 'utf8' }
+                );
+
+                const size = info.match(
+                    /Page size:\s+([\d.]+)\s+x\s+([\d.]+)\s+pts/
+                );
+
+                const pages = info.match(/Pages:\s+(\d+)/);
+
+                assert.ok(size, `Missing PDF dimensions: ${filename}`);
+                assert.ok(pages, `Missing page count: ${filename}`);
+
+                const widthMm = Number(size[1]) * 25.4 / 72;
+                const heightMm = Number(size[2]) * 25.4 / 72;
+
+                assert.ok(
+                    Math.abs(widthMm - Number(thermal.paper)) <= 1,
+                    `Incorrect width: ${filename}: ${widthMm}mm`
+                );
+
+                assert.ok(
+                    Math.abs(heightMm - thermal.height) <= 1,
+                    `Incorrect height: ${filename}: expected ${thermal.height}mm, actual ${heightMm}mm`
+                );
+
+                if (!thermal.paginated) {
+                    assert.equal(
+                        Number(pages[1]),
+                        1,
+                        `Unexpected pagination: ${filename}`
+                    );
+                }
+
+                console.log(
+                    `PDF verified: ${widthMm.toFixed(1)}mm x ${heightMm.toFixed(1)}mm, ${pages[1]} page(s)`
+                );
+            }
         };
 
         await viewport(1280);
@@ -191,6 +241,17 @@ try {
         await evaluate(() => document.querySelector('[data-testid="pos-print-order"]').scrollIntoView({ block: 'center' }));
         await screenshot('pos-order-actions.png');
         assert.ok(await click('[data-testid="pos-print-order"]'));
+
+        await waitFor(() => {
+            const button = document.querySelector('form[wire\\:submit="printOrder"] button[type="submit"]');
+            return button && !button.disabled
+                && button.getBoundingClientRect().height > 0;
+        });
+
+        await screenshot('order-preview-before-save.png');
+
+        assert.ok(await click('form[wire\\:submit="printOrder"] button[type="submit"]'));
+
         await waitFor(() => /\/sales-orders\/\d+\/print/.test(location.pathname) && window.orderPrintRequested);
         const printPath = await evaluate(() => location.pathname);
         const order = printPath.split('/')[2];
@@ -214,9 +275,46 @@ try {
         await screenshot('sales-orders.png');
 
         await onPos(`/pos?order=${order}`);
-        await visible('order-review-title');
-        assert.ok(await click('[wire\\:click="acceptSalesOrderReview"]'));
-        await waitFor(() => document.querySelector('[wire\\:click="addCreditBalance"]')?.getBoundingClientRect().height > 0 && document.querySelector('#order-review-title').getBoundingClientRect().height === 0);
+
+        // An unchanged order must restore without requiring price review.
+        await waitFor(order => {
+            const wire = document.querySelector('[data-testid="pos-print-order"]')
+                ?.closest('[wire\\:id]')?.__livewire?.$wire;
+
+            return wire
+                && Number(wire.$get('source_order_id')) === Number(order)
+                && wire.$get('cart').length === 1
+                && !!wire.$get('reviewed_order_token');
+        }, order);
+
+        assert.ok(await evaluate(() => {
+            const modal = document.querySelector('#order-review-title');
+            return !modal || modal.getBoundingClientRect().height === 0;
+        }), 'Unchanged order must not require price review');
+
+        const restored = await evaluate(() => {
+            const wire = document.querySelector('[data-testid="pos-print-order"]')
+                .closest('[wire\\:id]').__livewire.$wire;
+
+            const line = wire.$get('cart')[0];
+
+            return {
+                product: Number(line.product_id),
+                quantity: Number(line.quantity),
+                price: Number(line.unit_price)
+            };
+        });
+
+        assert.deepEqual(restored, {
+            product: Number(fixtures.product),
+            quantity: 1,
+            price: 25000
+        });
+
+        console.log('PASS: Unchanged order restored without review.');
+        await screenshot('unchanged-order-restored.png');
+
+        await waitFor(() => document.querySelector('[wire\\:click="addCreditBalance"]')?.getBoundingClientRect().height > 0);
         await evaluate(async () => {
             const wire = document.querySelector('[data-testid="pos-print-order"]').closest('[wire\\:id]').__livewire.$wire;
             await wire.$set('payments.0.amount', '10000');
@@ -233,6 +331,141 @@ try {
             await open(`${receipt}?paper=${paper}`, `[data-paper-size="${paper}"]`);
             assert.ok(await evaluate(() => document.querySelector('#customer-receipt').innerText.includes('Partially Paid')));
             await pdf(`partial-receipt-${paper}.pdf`);
+
+            if (process.env.RECEIPT_STRESS === '1') {
+                const original = await evaluate(() =>
+                    document.querySelector('#customer-receipt').innerHTML
+                );
+
+                for (const count of [1, 5, 10, 30, 50, 100]) {
+                    for (const language of ['en', 'sw']) {
+                        for (const theme of ['light', 'dark']) {
+
+                            await evaluate((original, count, language, theme) => {
+                                const receipt = document.querySelector('#customer-receipt');
+                                receipt.innerHTML = original;
+
+                                document.documentElement.classList.toggle('dark', theme === 'dark');
+
+                                const body = receipt.querySelector('.receipt-body');
+                                const template = body.querySelector('.receipt-item').cloneNode(true);
+
+                                body.replaceChildren();
+
+                                for (let i = 1; i <= count; i++) {
+                                    const item = template.cloneNode(true);
+                                    const id = String(i).padStart(3, '0');
+
+                                    item.querySelector('.receipt-item-name').textContent =
+                                        language === 'sw'
+                                        ? `ITEM${id} Bomba la maji lenye ubora wa hali ya juu kwa matumizi ya ujenzi na viwandani END${id}`
+                                        : `ITEM${id} Heavy Duty Galvanized Industrial Water Pipe With Extra Long Product Description END${id}`;
+
+                                    item.querySelector('.receipt-item-pricing').textContent =
+                                        '123.456 PCS x 123,456,789';
+
+                                    item.querySelector('.receipt-item-total').textContent =
+                                        '15,241,481,342';
+
+                                    const location = item.querySelector('.receipt-item-location');
+
+                                    if (location) {
+                                        location.textContent =
+                                            'Main Warehouse Long Location Name';
+                                    }
+
+                                    body.appendChild(item);
+                                }
+
+                                let footer = receipt.querySelector('.receipt-footer');
+
+                                if (!footer) {
+                                    footer = document.createElement('div');
+                                    footer.className = 'receipt-footer';
+                                    receipt.appendChild(footer);
+                                }
+
+                                footer.textContent =
+                                    'RECEIPTEND Thank you for shopping. Asante kwa kununua bidhaa zetu.';
+
+                            }, original, count, language, theme);
+
+                            await send('Emulation.setEmulatedMedia', {
+                                media: 'print'
+                            });
+
+                            const overflow = await evaluate(() => {
+                                const receipt = document.querySelector('#customer-receipt');
+                                const bounds = receipt.getBoundingClientRect();
+
+                                return [...receipt.querySelectorAll('p, span')]
+                                    .filter(element => {
+                                        const range = document.createRange();
+                                        range.selectNodeContents(element);
+
+                                        return [...range.getClientRects()].some(rect =>
+                                            rect.right > bounds.right + 1 ||
+                                            rect.left < bounds.left - 1
+                                        );
+                                    })
+                                    .map(element => element.textContent)
+                                    .slice(0, 10);
+                            });
+
+                            assert.deepEqual(
+                                overflow,
+                                [],
+                                `Receipt clipping: ${paper}/${count}/${language}/${theme}`
+                            );
+
+                            const filename =
+                                `stress-${paper}-${count}-${language}-${theme}.pdf`;
+
+                            await pdf(filename);
+
+                            const extracted = execFileSync(
+                                'pdftotext',
+                                [resolve(output, filename), '-'],
+                                { encoding: 'utf8' }
+                            );
+
+                            const compact = extracted.replace(/\s+/g, '');
+
+                            for (let i = 1; i <= count; i++) {
+                                const id = String(i).padStart(3, '0');
+
+                                assert.ok(compact.includes(`ITEM${id}`), filename);
+                                assert.ok(compact.includes(`END${id}`), filename);
+                            }
+
+                            assert.ok(compact.includes('RECEIPTEND'), filename);
+
+                            const description = language === 'sw'
+                                ? 'Bomba la maji lenye ubora wa hali ya juu kwa matumizi ya ujenzi na viwandani'
+                                : 'Heavy Duty Galvanized Industrial Water Pipe With Extra Long Product Description';
+
+                            const expected = description.replace(/\s+/g, '');
+
+                            assert.equal(
+                                compact.split(expected).length - 1,
+                                count,
+                                `Missing product text: ${filename}`
+                            );
+
+                            console.log(`PASS: ${paper}mm / ${count} items / ${language} / ${theme}`);
+                        }
+                    }
+                }
+
+                await evaluate(original => {
+                    document.querySelector('#customer-receipt').innerHTML = original;
+                    document.documentElement.classList.remove('dark');
+                }, original);
+
+                await send('Emulation.setEmulatedMedia', {
+                    media: ''
+                });
+            }
             if (paper === '80') await screenshot('partial-payment-receipt.png');
         }
 

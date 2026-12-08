@@ -63,7 +63,7 @@ function compatibilityStaff($test, string $role, bool $branchless = false): User
     ]);
     $customRole->givePermissionTo(array_map(
         fn ($name) => Permission::findOrCreate($name, 'web'),
-        ['access pos', 'sales.view', 'reports.sales'],
+        ['access pos', 'sales.view', 'reports.sales', 'print receipt'],
     ));
     $user = User::factory()->create([
         'company_id' => $test->company->id, 'branch_id' => $branchless ? null : $test->branch->id,

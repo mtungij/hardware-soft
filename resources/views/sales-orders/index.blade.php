@@ -66,7 +66,7 @@
                         <div class="flex flex-col items-start gap-2 text-xs font-bold text-blue-700 dark:text-blue-300">
                             <a href="{{ route('sales-orders.show', $order) }}">{{ __('sales_orders.details') }}</a>
                             @can('sales_orders.print')<a href="{{ route('sales-orders.print', $order) }}">{{ __('sales_orders.reprint') }}</a>@endcan
-                            @if($order->status === 'cancelled' && ! $order->has_linked_sale)
+                            @if(auth()->user()->can('sales_orders.delete') && $order->status === 'cancelled' && ! $order->has_linked_sale)
                                 <button type="button" data-testid="delete-sales-order"
                                     x-on:click="orderToDelete = @js(['action' => route('sales-orders.destroy', $order), 'reference' => $order->reference]); $dispatch('open-modal', 'delete-sales-order')"
                                     class="inline-flex items-center gap-1.5 text-left text-red-700 hover:underline dark:text-red-300">
@@ -88,6 +88,7 @@
         </tbody>
     </table>
     <div class="mt-4">{{ $page->links() }}</div>
+    @can('sales_orders.delete')
     <x-modal centered name="delete-sales-order" maxWidth="md" focusable>
         <form method="post" x-bind:action="orderToDelete?.action" role="dialog" aria-modal="true" aria-labelledby="delete-sales-order-title" aria-describedby="delete-sales-order-question delete-sales-order-reference" class="p-5">
             @csrf
@@ -101,5 +102,6 @@
             </div>
         </form>
     </x-modal>
+    @endcan
     </div>
 </x-app-layout>

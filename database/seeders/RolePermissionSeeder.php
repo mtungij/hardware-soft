@@ -5,6 +5,7 @@ namespace Database\Seeders;
 use App\Models\Role;
 use App\Services\CompanyRoleService;
 use App\Support\AdminRolePermissions;
+use App\Support\SalesOrderPermissions;
 use Illuminate\Database\Seeder;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\PermissionRegistrar;
@@ -144,8 +145,7 @@ class RolePermissionSeeder extends Seeder
             Permission::query()->firstOrCreate(['name' => $permissionName, 'guard_name' => $this->guard]);
         }
 
-        $orderPermissions = ['sales_orders.view', 'sales_orders.create', 'sales_orders.print', 'sales_orders.convert', 'sales_orders.cancel'];
-        foreach ($orderPermissions as $permissionName) {
+        foreach ([...SalesOrderPermissions::DEFAULTS, 'sales_orders.delete'] as $permissionName) {
             Permission::query()->firstOrCreate(['name' => $permissionName, 'guard_name' => $this->guard]);
         }
 
@@ -208,6 +208,7 @@ class RolePermissionSeeder extends Seeder
         }
         $this->newTemplateRole('Manager')?->syncPermissions(Permission::where('guard_name', $this->guard)->get());
         $this->newTemplateRole('Manager')?->revokePermissionTo('company-settings.update');
+        $this->newTemplateRole('Manager')?->revokePermissionTo('sales_orders.delete');
         $this->newTemplateRole('Manager')?->revokePermissionTo('production.manage_machines');
         $this->newTemplateRole('Manager')?->revokePermissionTo('production.finalize_costing');
         $this->newTemplateRole('Manager')?->revokePermissionTo(['production.manage_quality_plans', 'production.approve_quality']);
@@ -373,13 +374,8 @@ class RolePermissionSeeder extends Seeder
         $this->newTemplateRole('Manager')?->revokePermissionTo(['sms.settings.view', 'sms.settings.manage', 'sms.test']);
         $this->newTemplateRole('Cashier')?->givePermissionTo('sms.send');
 
-        $this->newTemplateRole('Cashier')?->givePermissionTo(['sales_orders.view', 'sales_orders.create', 'sales_orders.print', 'sales_orders.convert']);
-        $this->newTemplateRole('Store Keeper')?->givePermissionTo('sales_orders.view');
-        $this->newTemplateRole('Accountant')?->givePermissionTo('sales_orders.view');
-        if ($manager = $this->newTemplateRole('Manager')) {
-            if (! $manager->hasPermissionTo('sales.cancel')) {
-                $manager->revokePermissionTo('sales_orders.cancel');
-            }
+        foreach ($this->newTemplates as $role) {
+            $role->givePermissionTo(SalesOrderPermissions::DEFAULTS);
         }
 
         // Existing Admin grants and scope settings stay as configured.

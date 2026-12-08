@@ -25,7 +25,7 @@ beforeEach(function () {
         Permission::findOrCreate($permission, 'web');
     }
     $this->role = Role::create(['company_id' => $this->company->id, 'name' => 'Receipt Viewer', 'guard_name' => 'web', 'sales_scope' => 'own']);
-    $this->role->syncPermissions(['sales.view']);
+    $this->role->syncPermissions(['sales.view', 'print receipt']);
     $this->reader = User::factory()->create(['company_id' => $this->company->id, 'branch_id' => $this->branch->id, 'status' => 'active']);
     $this->reader->assignRole($this->role);
     $this->colleague = User::factory()->create(['company_id' => $this->company->id, 'branch_id' => $this->branch->id, 'status' => 'active']);
@@ -34,7 +34,7 @@ beforeEach(function () {
     $this->colleagueSale = receiptAuthorizationSale($this->branch, $this->colleague);
     $this->otherBranchSale = receiptAuthorizationSale($this->otherBranch, $this->colleague);
     $foreignUser = User::factory()->create(['company_id' => $this->otherCompany->id, 'branch_id' => $this->foreignBranch->id]);
-    $foreignUser->givePermissionTo('sales.view');
+    $foreignUser->givePermissionTo(['sales.view', 'print receipt']);
     $this->foreignUser = $foreignUser;
     $this->foreignSale = receiptAuthorizationSale($this->foreignBranch, $foreignUser);
     $this->actingAs($this->reader)->withSession(['staff_locale' => 'en']);
@@ -55,9 +55,9 @@ function receiptAuthorizationSale(Branch $branch, User $user): Sale
     ]);
 }
 
-test('sale viewers can print both receipt widths without printing or sale mutation permissions', function (bool $automaticReceipt) {
+test('authorized sale viewers can print both receipt widths without sale mutation permissions', function (bool $automaticReceipt) {
     Setting::query()->where('company_id', $this->company->id)->firstOrFail()->update(['show_receipt_after_sale' => $automaticReceipt]);
-    foreach (['print receipt', 'sales.cancel', 'sales.discount', 'sales.edit', 'sales.refund'] as $permission) {
+    foreach (['sales.cancel', 'sales.discount', 'sales.edit', 'sales.refund'] as $permission) {
         expect($this->reader->can($permission))->toBeFalse();
     }
     $this->get(route('sales.cancel', $this->sale))->assertForbidden();
@@ -72,6 +72,19 @@ test('sale viewers can print both receipt widths without printing or sale mutati
     $this->get(route('sales.receipt.complete', $this->sale))->assertRedirect(route('sales.show', $this->sale));
     expect($this->sale->fresh()->getAttributes())->toBe($snapshot);
 })->with([true, false]);
+
+test('revoking print receipt hides historical actions and blocks the receipt URLs', function () {
+    $this->role->revokePermissionTo('print receipt');
+    $this->actingAs($this->reader->fresh());
+    $url = route('sales.receipt', $this->sale);
+    $this->get(route('sales.show', $this->sale))->assertOk()->assertDontSee($url, false);
+    foreach (['items', 'sales', 'product', 'invoices'] as $view) {
+        $this->get(route('sales.index', ['view' => $view]))->assertOk()->assertDontSee($url, false);
+    }
+    $this->get($url)->assertForbidden();
+    $this->get(route('sales.receipt.complete', $this->sale))->assertForbidden();
+    Volt::test('sales.receipt', ['sale' => $this->sale])->assertForbidden();
+});
 
 test('guests cannot access receipt routes or mount receipt components directly', function () {
     $this->app['auth']->forgetGuards();
@@ -113,7 +126,7 @@ test('even company scope and super admin cannot expose receipts from another com
 
 test('receipt hydration rechecks access after permission revocation', function () {
     $component = Volt::test('sales.receipt', ['sale' => $this->sale])->assertSee($this->sale->sale_number);
-    $this->role->revokePermissionTo('sales.view');
+    $this->role->revokePermissionTo('print receipt');
     $this->actingAs($this->reader->fresh());
     $component->call('$refresh')->assertForbidden();
 });
@@ -125,14 +138,14 @@ test('receipt model state is locked against sale and settings replacement', func
     expect(fn () => $component->set('settings', null))->toThrow(CannotUpdateLockedPropertyException::class);
 });
 
-test('obsolete printing permission is not selectable and its historical grants are retained', function () {
+test('receipt printing is selectable under Sales and retains the original permission grant', function () {
     $permission = Permission::findByName('print receipt', 'web');
     $this->role->givePermissionTo($permission);
     $this->reader->givePermissionTo('roles.manage');
     $this->actingAs($this->reader->fresh());
-    expect(RolePermissionCatalog::groups()->flatten()->pluck('name'))->not->toContain('print receipt');
+    expect(RolePermissionCatalog::groups()['Sales / POS']->pluck('name'))->toContain('print receipt');
     Volt::test('roles.index')->call('editRole', $this->role->id)
-        ->assertDontSeeHtml('value="print receipt"')->call('save')->assertHasNoErrors();
+        ->assertSeeHtml('value="print receipt"')->assertSee('Print Receipt')->call('save')->assertHasNoErrors();
     expect(Permission::findByName('print receipt', 'web')->id)->toBe($permission->id)
         ->and($this->role->fresh()->hasPermissionTo('print receipt'))->toBeTrue();
     foreach (['sales.cancel', 'sales.discount', 'sales.edit', 'sales.refund'] as $name) {
@@ -166,12 +179,12 @@ test('manual receipts use company width and temporary overrides never change the
     $setting = Setting::where('company_id', $this->company->id)->firstOrFail();
     $setting->update(['default_receipt_width' => $width]);
     $snapshot = $setting->fresh()->getAttributes();
-    expect($this->reader->can('print receipt'))->toBeFalse();
+    expect($this->reader->can('print receipt'))->toBeTrue();
     $this->get(route('sales.receipt', $this->sale))->assertOk()
-        ->assertSee('data-paper-size="'.$width.'"', false)->assertSee('size: '.$width.'mm auto', false);
+        ->assertSee('data-paper-size="'.$width.'"', false)->assertSee('size: '.$width.'mm 297mm', false);
     foreach (['58', '80'] as $override) {
         $this->get(route('sales.receipt', ['sale' => $this->sale, 'paper' => $override]))->assertOk()
-            ->assertSee('data-paper-size="'.$override.'"', false)->assertSee('size: '.$override.'mm auto', false);
+            ->assertSee('data-paper-size="'.$override.'"', false)->assertSee('size: '.$override.'mm 297mm', false);
     }
     foreach (['invalid', ['58']] as $invalid) {
         $this->get(route('sales.receipt', ['sale' => $this->sale, 'paper' => $invalid]))->assertOk()

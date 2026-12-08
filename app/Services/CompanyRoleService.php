@@ -29,9 +29,11 @@ class CompanyRoleService
                 $role = Role::query()->where('company_id', $company->id)->where('guard_name', 'web')
                     ->where('source_role_id', $template->id)->first() ?? Role::query()->firstOrCreate([
                         'company_id' => $company->id, 'name' => $template->name, 'guard_name' => 'web',
-                    ], $template->only(['sales_scope', 'stock_scope', 'report_scope']) + ['source_role_id' => $template->id]);
+                    ], $template->only(['sales_scope', 'stock_scope', 'report_scope', 'legacy_sales_view_disabled'])
+                        + ['source_role_id' => $template->id]);
                 if ($role->wasRecentlyCreated) {
-                    $role->syncPermissions($template->permissions->where('guard_name', $template->guard_name)->pluck('name')->push('create expenses')->unique()->all());
+                    $role->syncPermissions($template->permissions->where('guard_name', $template->guard_name)->pluck('name')
+                        ->push('create expenses')->unique()->all());
                 }
 
                 return $role;
@@ -46,10 +48,10 @@ class CompanyRoleService
         return $roles->each->unsetRelation('permissions');
     }
 
-    public function save(User $actor, ?int $roleId, array $attributes, array $permissions): Role
+    public function save(User $actor, ?int $roleId, array $attributes, array $permissions, bool $manageSalesView = false): Role
     {
         abort_unless($actor->company_id && $actor->can('roles.manage'), 403);
-        $role = DB::transaction(function () use ($actor, $roleId, $attributes, $permissions) {
+        $role = DB::transaction(function () use ($actor, $roleId, $attributes, $permissions, $manageSalesView) {
             Company::query()->whereKey($actor->company_id)->lockForUpdate()->firstOrFail();
             $source = $roleId ? Role::query()->forCompany($actor->company_id)->where('guard_name', 'web')->findOrFail($roleId) : null;
             abort_if(($source?->name === 'Super Admin' || $attributes['name'] === 'Super Admin') && ! $actor->hasRole('Super Admin', 'web'), 403);
@@ -81,9 +83,20 @@ class CompanyRoleService
                 ->where('name', $attributes['name'])->whereNotIn('id', $ignoredIds)->exists()) {
                 throw ValidationException::withMessages(['name' => 'This company already has a role with that name.']);
             }
-            $role ??= new Role(array_merge($source?->only(['sales_scope', 'stock_scope', 'report_scope']) ?? [], [
+            $original = $role ?? $source;
+            $role ??= new Role(array_merge($source?->only(['sales_scope', 'stock_scope', 'report_scope', 'legacy_sales_view_disabled']) ?? [], [
                 'company_id' => $actor->company_id, 'source_role_id' => $source?->id, 'guard_name' => 'web',
             ]));
+            if ($manageSalesView) {
+                $permissions = array_values(array_diff($permissions, ['view sales']));
+                if ($original?->permissions->contains('name', 'view sales')) {
+                    $role->legacy_sales_view_disabled = ! in_array('sales.view', $permissions, true);
+                    $permissions[] = 'view sales';
+                    if (! $original->permissions->contains('name', 'sales.view')) {
+                        $permissions = array_values(array_diff($permissions, ['sales.view']));
+                    }
+                }
+            }
             $role->fill(Arr::only($attributes, ['name', 'sales_scope', 'stock_scope', 'report_scope']))->save();
             $role->syncPermissions($permissions);
             if ($source && $source->company_id === null) {

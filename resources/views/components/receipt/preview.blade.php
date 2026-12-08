@@ -230,6 +230,90 @@
             }
         }
 
+
+        /* HARDEX receipt wrapping and pagination */
+
+        .receipt-paper,
+        .receipt-paper * {
+            box-sizing: border-box;
+        }
+
+        .receipt-paper {
+            min-width: 0;
+            overflow-wrap: anywhere;
+        }
+
+        .receipt-paper p,
+        .receipt-paper span {
+            min-width: 0;
+            max-width: 100%;
+            overflow-wrap: anywhere;
+        }
+
+        .receipt-paper img {
+            max-width: 100%;
+        }
+
+        .receipt-item-name {
+            display: block;
+            max-width: 100%;
+            white-space: normal;
+            overflow: visible;
+            text-overflow: clip;
+            overflow-wrap: anywhere;
+            word-break: normal;
+        }
+
+        .receipt-item-detail {
+            grid-template-columns: minmax(0, 1fr)
+                minmax(0, auto);
+        }
+
+        .receipt-item-pricing,
+        .receipt-item-total {
+            min-width: 0;
+            max-width: 100%;
+            white-space: normal;
+            overflow-wrap: anywhere;
+        }
+
+        .summary-row {
+            flex-wrap: wrap;
+        }
+
+        .summary-row span:first-child {
+            flex: 1 1 35%;
+            min-width: 0;
+        }
+
+        .summary-row span:last-child {
+            flex: 0 1 auto;
+            min-width: 0;
+            max-width: 100%;
+            white-space: normal;
+            overflow-wrap: anywhere;
+            margin-left: auto;
+        }
+
+        .receipt-body,
+        .receipt-summary,
+        .receipt-footer {
+            break-inside: auto;
+            page-break-inside: auto;
+        }
+
+        .receipt-paper[data-paper-size="58"] .receipt-item-detail {
+            column-gap: 1mm;
+        }
+
+        .receipt-paper[data-paper-size="58"] .receipt-item-name {
+            font-size: 12px;
+        }
+
+        .receipt-paper[data-paper-size="58"] .receipt-item-detail {
+            font-size: 10.5px;
+        }
+
         @media print {
             @page {
                 size: {{ $paperSize === 'a4' ? 'A4' : $paperSize.'mm 297mm' }};
@@ -275,6 +359,31 @@
                 print-color-adjust: exact;
             }
 
+
+            html,
+            body,
+            .receipt-page,
+            #customer-receipt {
+                overflow: visible !important;
+                max-height: none !important;
+            }
+
+            #customer-receipt .receipt-body,
+            #customer-receipt .receipt-summary,
+            #customer-receipt .receipt-footer {
+                break-inside: auto;
+                page-break-inside: auto;
+            }
+
+            #customer-receipt .receipt-item {
+                break-inside: avoid;
+                page-break-inside: avoid;
+            }
+
+            #customer-receipt .summary-row {
+                break-inside: avoid;
+            }
+
             #customer-receipt *,
             #customer-receipt img {
                 color: #000 !important;
@@ -303,6 +412,15 @@
             #customer-receipt .receipt-item-total {
                 color: #000 !important;
                 font-weight: 700 !important;
+            }
+
+
+            #customer-receipt[data-paper-size="58"] .receipt-item-name {
+                font-size: 12px !important;
+            }
+
+            #customer-receipt[data-paper-size="58"] .receipt-item-detail {
+                font-size: 10.5px !important;
             }
 
             .no-print,
@@ -382,6 +500,134 @@
             window.location.assign(window.hardexReceiptReturnUrl);
         });
 
+        window.hardexFitThermalPaper = function () {
+            const receipt = document.getElementById('customer-receipt');
+
+            if (!receipt) {
+                return null;
+            }
+
+            const paper = receipt.dataset.paperSize;
+
+            if (!['58', '80'].includes(paper)) {
+                return null;
+            }
+
+            let pageRule = null;
+
+            for (const sheet of document.styleSheets) {
+                try {
+                    for (const rule of sheet.cssRules) {
+                        if (
+                            rule instanceof CSSMediaRule
+                            && rule.conditionText.trim() === 'print'
+                            && rule.cssText.includes('#customer-receipt')
+                        ) {
+                            for (const child of rule.cssRules) {
+                                if (child instanceof CSSPageRule) {
+                                    pageRule = child;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (pageRule) break;
+                    }
+                } catch (error) {
+                    // Ignore inaccessible stylesheets.
+                }
+
+                if (pageRule) break;
+            }
+
+            if (!pageRule) {
+                return null;
+            }
+
+            const cssPixelsPerMm = 96 / 25.4;
+            const measuringStyle = document.createElement('style');
+
+            // Reuse the receipt print rules at their actual print width.
+            const printRules = [];
+
+            for (const sheet of document.styleSheets) {
+                try {
+                    for (const rule of sheet.cssRules) {
+                        if (
+                            rule instanceof CSSMediaRule
+                            && rule.conditionText.trim() === 'print'
+                            && rule.cssText.includes('#customer-receipt')
+                        ) {
+                            for (const child of rule.cssRules) {
+                                if (!(child instanceof CSSPageRule)) {
+                                    printRules.push(child.cssText);
+                                }
+                            }
+                        }
+                    }
+                } catch (error) {
+                    // Ignore inaccessible external stylesheets.
+                }
+            }
+
+            if (!printRules.length) {
+                return null;
+            }
+
+            measuringStyle.textContent = printRules.join('\n');
+            document.head.appendChild(measuringStyle);
+
+            let height;
+
+            try {
+                const contentHeight = Math.max(
+                    receipt.scrollHeight,
+                    receipt.getBoundingClientRect().height
+                );
+
+                // Allow a small bottom feed margin.
+                height = Math.max(
+                    40,
+                    Math.ceil(contentHeight / cssPixelsPerMm + 3)
+                );
+            } finally {
+                measuringStyle.remove();
+            }
+
+            if (!Number.isFinite(height)) {
+                return null;
+            }
+
+            // Avoid oversized pages on printers and browsers
+            // that cannot handle very long custom paper.
+            if (height > 1000) {
+                pageRule.style.setProperty(
+                    'size', `${paper}mm 297mm`
+                );
+                return {
+                    paper,
+                    height: 297,
+                    paginated: true
+                };
+            }
+
+            pageRule.style.setProperty(
+                'size', `${paper}mm ${height}mm`
+            );
+
+            pageRule.style.setProperty('margin', '0');
+
+            return {
+                paper,
+                height,
+                paginated: false
+            };
+        };
+
+        window.addEventListener('beforeprint', () => {
+            window.hardexFitThermalPaper();
+        });
+
         window.printCustomerReceipt = async function () {
             const receipt = document.getElementById('customer-receipt');
             const images = receipt ? Array.from(receipt.querySelectorAll('img')) : Array.of();
@@ -417,6 +663,12 @@
                 image.addEventListener('error', finish, { once: true });
                 window.setTimeout(finish, 5000);
             })));
+
+            if (document.fonts?.ready) {
+                await document.fonts.ready;
+            }
+
+            window.hardexFitThermalPaper();
 
             window.hardexReceiptPrintStarted = true;
             window.print();

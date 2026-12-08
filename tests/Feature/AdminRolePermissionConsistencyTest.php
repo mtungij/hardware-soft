@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Services\CompanyRoleService;
 use App\Services\PaymentMethodService;
 use App\Support\InventorySettings;
+use App\Support\SalesOrderPermissions;
 use Database\Seeders\RolePermissionSeeder;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
@@ -202,6 +203,7 @@ test('public company registration provisions tenant Admin and Super Admin before
     $admin = $actor->roles()->sole();
     $super = Role::namedForCompany('Super Admin', $actor->company_id);
     expect($admin->name)->toBe('Admin')->and($admin->company_id)->toBe($actor->company_id)
-        ->and(consistencyGrants($admin))->toBe(consistencyGrants($super));
+        ->and(consistencyGrants($admin))->toBe(consistencyGrants($super))
+        ->and(consistencyGrants($admin))->toContain(...SalesOrderPermissions::DEFAULTS);
     $this->get(route('pos.index'))->assertOk();
 });

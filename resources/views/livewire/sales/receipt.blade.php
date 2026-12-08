@@ -1,8 +1,8 @@
 <?php
 
 use App\Models\Sale;
-use App\Support\AuthorizationScope;
 use App\Support\InventorySettings;
+use App\Support\SaleReceiptAccess;
 
 use function Livewire\Volt\hydrate;
 use function Livewire\Volt\layout;
@@ -11,14 +11,15 @@ use function Livewire\Volt\state;
 
 layout('layouts.print');
 
-state(['sale' => null, 'settings' => null])->locked();
+state(['sale' => null, 'settings' => null, 'checkoutReceipt' => false])->locked();
 
 hydrate(function () {
-    AuthorizationScope::authorizeSale(auth()->user(), $this->sale);
+    SaleReceiptAccess::authorize(auth()->user(), $this->sale, $this->checkoutReceipt);
 });
 
 mount(function (Sale $sale) {
-    AuthorizationScope::authorizeSale(auth()->user(), $sale);
+    $this->checkoutReceipt = request()->routeIs('sales.receipt.checkout');
+    SaleReceiptAccess::authorize(auth()->user(), $sale, $this->checkoutReceipt);
     $this->sale = $sale->load([
         'customer',
         'company',
@@ -43,13 +44,14 @@ mount(function (Sale $sale) {
     $paperSize = InventorySettings::receiptPaperSize($settings, request()->query('paper'));
     $customerName = $sale->temporary_customer_name ?: $sale->customer?->name ?: 'Walk-in Customer';
     $footerMessage = $settings?->receipt_footer_message;
-    $returnUrl = route('sales.receipt.complete', $sale);
+    $receiptRoute = $checkoutReceipt ? 'sales.receipt.checkout' : 'sales.receipt';
+    $returnUrl = route($receiptRoute.'.complete', $sale);
     $canSell = auth()->user()->can('sales.create');
 @endphp
 
 <x-receipt.preview
     :paper-size="$paperSize"
-    paper-route="sales.receipt"
+    :paper-route="$receiptRoute"
     :paper-parameters="['sale' => $sale]"
     :reference="$sale->sale_number"
     :heading="__('application.receipt_preview_a00475b4')"

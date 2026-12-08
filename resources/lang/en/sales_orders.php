@@ -39,5 +39,5 @@ return [
     'legacy_credit_mismatch' => 'The credit amount must match the outstanding sale balance.',
     'insufficient_payment' => 'Enter enough payment to cover this sale or enable Credit — Outstanding Balance.',
     'checkout_breakdown' => 'Payment at checkout', 'collections_by_method' => 'Collections for these sales by method',
-    'permissions' => ['view' => 'View sales orders', 'create' => 'Create sales orders', 'print' => 'Print sales orders', 'convert' => 'Convert sales orders', 'cancel' => 'Cancel sales orders'],
+    'permissions' => ['view' => 'View sales orders', 'create' => 'Create sales orders', 'print' => 'Print sales orders', 'convert' => 'Convert sales orders', 'cancel' => 'Cancel sales orders', 'delete' => 'Delete Sales Orders'],
 ];

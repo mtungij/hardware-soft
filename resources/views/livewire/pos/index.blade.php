@@ -1455,8 +1455,8 @@ $completeSale = function (InventoryService $inventory) {
 
         $showReceipt = (bool) InventorySettings::forCompany($this->company_id)?->show_receipt_after_sale;
         $this->resetCompletedSale();
-        if ($showReceipt) {
-            $this->redirectRoute('sales.receipt', $sale, navigate: true);
+        if ($showReceipt && \App\Support\SaleReceiptAccess::rememberCheckout(auth()->user(), $sale)) {
+            $this->redirectRoute('sales.receipt.checkout', $sale, navigate: true);
         } else {
             $this->sale_success_message = __('feedback.sale_completed_ready', ['number' => $sale->sale_number]);
         }

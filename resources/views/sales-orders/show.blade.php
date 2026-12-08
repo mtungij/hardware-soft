@@ -8,7 +8,9 @@
         @endif
         @if($showSale)
             <a href="{{ route('sales.show', $order->sale) }}" class="rounded-lg border px-3 py-2 text-sm font-bold">{{ __('sales_orders.sale') }}</a>
-            <a href="{{ route('sales.receipt', $order->sale) }}" class="rounded-lg border px-3 py-2 text-sm font-bold">{{ __('sales_orders.receipt') }}</a>
+            @can('print receipt')
+                <a href="{{ route('sales.receipt', $order->sale) }}" class="rounded-lg border px-3 py-2 text-sm font-bold">{{ __('sales_orders.receipt') }}</a>
+            @endcan
         @endif
     </x-page-header>
     <div class="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
