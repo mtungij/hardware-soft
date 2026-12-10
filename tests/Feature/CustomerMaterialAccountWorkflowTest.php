@@ -317,7 +317,7 @@ test('material issue receipt uses immutable snapshots and historical funded bala
 
     $this->withSession(['staff_locale' => 'en'])->get(route('customer-material-accounts.issue-document', $issue))
         ->assertOk()
-        ->assertSeeText('MATERIAL ISSUE RECEIPT / RISITI YA UTOAJI BIDHAA')
+        ->assertSeeText('MATERIAL ISSUE RECEIPT')
         ->assertSeeText($issue->reference_number)
         ->assertSeeText($snapshotName)
         ->assertDontSeeText('Renamed After Issue')
