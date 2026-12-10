@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Models\Concerns\HasCompany;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
@@ -38,6 +39,26 @@ class CustomerMaterialTransaction extends Model
     public function source(): MorphTo
     {
         return $this->morphTo();
+    }
+
+    public function scopeWithStatementNotes(Builder $query): Builder
+    {
+        // Older refund statement rows contain the reason while the receipt holds the note.
+        $refundNote = CustomerMaterialCashTransaction::query()->select('notes')
+            ->where('transaction_type', 'refund')
+            ->whereColumn('id', 'customer_material_transactions.source_id')
+            ->whereColumn('company_id', 'customer_material_transactions.company_id')
+            ->whereColumn('branch_id', 'customer_material_transactions.branch_id')
+            ->whereColumn('customer_material_account_id', 'customer_material_transactions.customer_material_account_id')
+            ->where('customer_material_transactions.source_type', CustomerMaterialCashTransaction::class)
+            ->limit(1);
+
+        return $query->addSelect(['refund_note' => $refundNote]);
+    }
+
+    public function statementNotes(): ?string
+    {
+        return $this->refund_note ?? $this->notes;
     }
 
     protected function casts(): array

@@ -217,7 +217,8 @@ $updatedPaidAmount = function (): void {
 
 $canUpdateSellingPrice = fn (): bool => auth()->user()?->hasAnyRole(['Super Admin', 'Admin']) ?? false;
 
-$savePurchase = function (string $status, bool $sendEmail = false) {
+$savePurchase = function (mixed $status, bool $sendEmail = false) {
+    Purchase::validateEditableStatus($status);
     $this->normalizeNumericState();
     $this->recalculateTotals();
 
@@ -411,6 +412,7 @@ $updatedBranchId = function () { $this->payment_method = \App\Services\PaymentMe
 
     <x-card>
         <form wire:submit="submitPurchase" class="space-y-6">
+            @error('status') <p class="text-sm text-red-700 dark:text-red-300" role="alert">{{ $message }}</p> @enderror
             <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
                 <label class="block text-sm font-bold text-slate-700 dark:text-slate-200">{{ __('application.supplier_55edd462') }}
                     <select wire:model.live="supplier_id" class="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-navy-950">

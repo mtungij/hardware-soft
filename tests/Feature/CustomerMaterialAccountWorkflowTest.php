@@ -158,6 +158,7 @@ test('no deposit insufficient stock refunds and cancellation are enforced withou
 });
 
 test('material account pages reports and permissions are wired', function () {
+    $this->withSession(['staff_locale' => 'en']);
     $account = createAcceptanceMaterialAccount($this);
     $this->get(route('customer-material-accounts.index'))->assertOk()->assertSee('Customer Material Accounts');
     $this->get(route('customer-material-accounts.create'))->assertOk()->assertSee('Agreed Material Plan');
@@ -460,6 +461,7 @@ test('customer material WhatsApp language safely falls back to English without a
 });
 
 test('post transaction plan amendments require reasons and printable documents render', function () {
+    $this->withSession(['staff_locale' => 'en']);
     $account = createAcceptanceMaterialAccount($this);
     $deposit = $this->service->recordDeposit($account, ['amount' => 500000, 'payment_method' => 'cash'], $this->user->id, 'document-deposit');
     $line = $account->planLines[0];

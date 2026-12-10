@@ -9,6 +9,8 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Validation\ValidationException;
+use LogicException;
 
 #[Fillable([
     'branch_id',
@@ -34,6 +36,24 @@ use Illuminate\Database\Eloquent\Relations\HasOne;
 class Purchase extends Model
 {
     use HasCompany, HasFactory;
+
+    private bool $postingReceipt = false;
+
+    protected static function booted(): void
+    {
+        static::saving(function (self $purchase): void {
+            if ($purchase->isDirty('status') && $purchase->status === 'received' && ! $purchase->postingReceipt) {
+                throw ValidationException::withMessages(['status' => __('purchases.received_requires_posting')]);
+            }
+        });
+    }
+
+    public static function validateEditableStatus(mixed $status): void
+    {
+        if (! in_array($status, ['draft', 'ordered'], true)) {
+            throw ValidationException::withMessages(['status' => __('purchases.invalid_save_status')]);
+        }
+    }
 
     public function branch(): BelongsTo
     {
@@ -83,7 +103,32 @@ class Purchase extends Model
     public function canBeModified(): bool
     {
         return ! in_array($this->status, ['received', 'cancelled'], true)
-            && ! $this->items()->where('received_quantity', '>', 0)->exists();
+            && ! ($this->has_received_items ?? $this->items()->where('received_quantity', '>', 0)->exists())
+            && ! ($this->has_posted_receipts ?? $this->goodsReceivingNotes()->where('status', 'posted')->exists());
+    }
+
+    public function updateFromPostedReceipt(GoodsReceivingNote $receipt): void
+    {
+        if ($this->getConnection()->transactionLevel() === 0 || ! $receipt->exists || $receipt->status !== 'posted'
+            || (int) $receipt->purchase_id !== (int) $this->id
+            || (int) $receipt->company_id !== (int) $this->company_id
+            || (int) $receipt->branch_id !== (int) $this->branch_id) {
+            throw new LogicException('Purchase receipt progress requires a matching posted receipt in the posting transaction.');
+        }
+
+        $this->postingReceipt = true;
+        try {
+            $fullyReceived = ! $this->items()->whereColumn('received_quantity', '<', 'ordered_quantity')->exists();
+            if (! $this->update([
+                'status' => $fullyReceived ? 'received' : 'ordered',
+                'received_by' => $receipt->posted_by,
+                'received_at' => $receipt->posted_at,
+            ])) {
+                throw new LogicException('Could not update purchase receipt progress.');
+            }
+        } finally {
+            $this->postingReceipt = false;
+        }
     }
 
     protected function casts(): array

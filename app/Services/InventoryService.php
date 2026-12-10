@@ -7,6 +7,7 @@ use App\Models\Company;
 use App\Models\Customer;
 use App\Models\DocumentSequence;
 use App\Models\GoodsReceivingNote;
+use App\Models\GoodsReceivingNoteItem;
 use App\Models\Product;
 use App\Models\ProductUnitConversion;
 use App\Models\Purchase;
@@ -27,14 +28,18 @@ use App\Support\NumberFormatter;
 use App\Support\PosCatalog;
 use App\Support\PosDiscount;
 use App\Support\PosSaleDate;
+use App\Support\PurchaseReceiptPayload;
 use App\Support\UiText;
+use Closure;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Database\QueryException;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use LogicException;
 
 class InventoryService
 {
@@ -1255,32 +1260,135 @@ class InventoryService
         return $user->hasAnyRole(['Super Admin', 'Admin', 'Manager', 'Store Keeper']);
     }
 
+    public function canUserReceivePurchase(?User $user, Purchase $purchase): bool
+    {
+        return $user && $user->isActive()
+            && (int) $user->company_id === (int) $purchase->company_id
+            && $user->canAccessBranch($purchase->branch_id)
+            && $user->hasAnyRole(['Super Admin', 'Admin', 'Manager', 'Store Keeper']);
+    }
+
+    public function purchaseReceivingLocations(User $user, Purchase $purchase): Collection
+    {
+        $eligible = fn (StockLocation $location) => (int) $location->company_id === (int) $purchase->company_id
+            && (int) $location->branch_id === (int) $purchase->branch_id
+            && $location->isActive() && $location->can_receive_stock
+            && ($location->pivot?->company_id === null || (int) $location->pivot->company_id === (int) $purchase->company_id);
+
+        if (! $this->canUserReceivePurchase($user, $purchase)) {
+            return collect();
+        }
+
+        $locations = $user->permittedStockLocations('can_receive', $purchase->branch_id)->filter($eligible)->values();
+        if ($locations->isEmpty() && ! $user->stockLocations()->exists()) {
+            $locations = StockLocation::query()
+                ->where('company_id', $purchase->company_id)
+                ->where('branch_id', $purchase->branch_id)
+                ->where('status', 'active')->where('is_active', true)->where('can_receive_stock', true)
+                ->orderByDesc('is_default')->orderBy('name')->get();
+        }
+
+        if (! InventorySettings::warehouseEnabled()) {
+            $counter = $this->getDispensingLocation($purchase->branch_id);
+            $locations = $locations->where('id', $counter->id)->values();
+        }
+
+        return $locations;
+    }
+
+    public function findPurchaseReceiptSubmission(Purchase $purchase, string $submissionId, User $user, bool $lock = false): ?GoodsReceivingNote
+    {
+        if (! Str::isUuid($submissionId)) {
+            throw ValidationException::withMessages(['receipt' => __('purchases.invalid_receipt_submission')]);
+        }
+        if (! $this->canUserReceivePurchase($user, $purchase)) {
+            throw ValidationException::withMessages(['receipt' => __('purchases.receipt_access_denied')]);
+        }
+
+        $receipt = $purchase->goodsReceivingNotes()
+            ->where('company_id', $purchase->company_id)
+            ->where('branch_id', $purchase->branch_id)
+            ->where('submission_id', strtolower($submissionId))
+            ->when($lock, fn ($query) => $query->lockForUpdate())->first();
+
+        if ($receipt && (int) $receipt->received_by !== (int) $user->id) {
+            throw ValidationException::withMessages(['receipt' => __('purchases.invalid_receipt_submission')]);
+        }
+
+        return $receipt;
+    }
+
     /**
      * @param  array<int, mixed>  $receivedLines
      * @param  array<string, mixed>  $header
      */
-    public function receivePurchase(Purchase $purchase, array $receivedLines, string $receivedDate, int $receivedBy, ?string $notes = null, array $header = []): GoodsReceivingNote
+    public function receivePurchase(Purchase $purchase, array $receivedLines, string $receivedDate, int $receivedBy, ?string $notes = null, array $header = [], ?string $submissionId = null, ?Closure $validateNewReceipt = null): GoodsReceivingNote
     {
+        $user = auth()->user();
+        if (! $user instanceof User || (int) $user->id !== $receivedBy || ! $this->canUserReceivePurchase($user, $purchase)) {
+            throw ValidationException::withMessages(['receipt' => __('purchases.receipt_access_denied')]);
+        }
+
+        $submissionId = strtolower($submissionId ?? (string) Str::uuid());
+        $receiptStatus = $header['status'] ?? 'posted';
+        if (! in_array($receiptStatus, ['draft', 'posted'], true)) {
+            throw ValidationException::withMessages(['receipt' => __('purchases.invalid_receipt_submission')]);
+        }
         $systemGeneratedGrn = (bool) ($header['grn_is_system_generated'] ?? blank($header['grn_number'] ?? null));
+        $payloadHash = PurchaseReceiptPayload::fingerprint($receivedLines, $receivedDate, $notes, $header, $receiptStatus, $systemGeneratedGrn);
 
         for ($attempt = 1; $attempt <= 3; $attempt++) {
             try {
-                return DB::transaction(function () use ($purchase, $receivedLines, $receivedDate, $receivedBy, $notes, $header, $systemGeneratedGrn) {
+                return DB::transaction(function () use ($purchase, $receivedLines, $receivedDate, $receivedBy, $notes, $header, $systemGeneratedGrn, $submissionId, $receiptStatus, $user, $payloadHash, $validateNewReceipt) {
                     $purchase = Purchase::query()
-                        ->with(['items'])
+                        ->where('company_id', $user->company_id)
                         ->whereKey($purchase->id)
                         ->lockForUpdate()
                         ->firstOrFail();
 
+                    if ($existing = $this->findPurchaseReceiptSubmission($purchase, $submissionId, $user, lock: true)) {
+                        if ($existing->submission_payload_hash === null) {
+                            throw ValidationException::withMessages(['receipt' => __('purchases.receipt_replay_unverifiable')]);
+                        }
+                        if (! hash_equals($existing->submission_payload_hash, $payloadHash)) {
+                            throw ValidationException::withMessages(['receipt' => __('purchases.receipt_payload_conflict')]);
+                        }
+
+                        return $existing;
+                    }
+
                     if ($purchase->status === 'cancelled') {
                         throw ValidationException::withMessages(['purchase' => __('application.cancelled_purchases_cannot_be_received_1ae8cbcb')]);
                     }
+                    if ($purchase->status === 'received') {
+                        throw ValidationException::withMessages(['receipt' => __('application.receipt_quantity_exceeds_the_remaining_purchase_quantity_2e2ddef7')]);
+                    }
+
+                    $validateNewReceipt?->__invoke();
 
                     $items = PurchaseItem::query()
-                        ->with(['product.purchaseUnit.measurementType', 'purchaseUnit', 'stockUnit'])
+                        ->with(['product.purchaseUnit.measurementType', 'product.unit.measurementType', 'product.measurementType', 'purchaseUnit.measurementType', 'stockUnit'])
+                        ->where('company_id', $purchase->company_id)
                         ->where('purchase_id', $purchase->id)
+                        ->orderBy('id')
                         ->lockForUpdate()
                         ->get();
+
+                    $defaultLocationId = isset($header['default_stock_location_id']) ? (int) $header['default_stock_location_id'] : null;
+                    $fallbackLocationId = null;
+                    $locationIds = [];
+                    foreach ($items as $item) {
+                        $input = $receivedLines[$item->id] ?? null;
+                        $line = is_array($input) ? $input : ['quantity' => $input];
+                        if ((float) ($line['quantity'] ?? 0) > 0) {
+                            $locationIds[$item->id] = (int) ($line['stock_location_id'] ?? $defaultLocationId
+                                ?? ($fallbackLocationId ??= InventorySettings::receivingLocation($purchase->branch_id)->id));
+                        }
+                    }
+                    $locations = $this->lockPurchaseReceivingLocations($purchase, $user, [...$locationIds, $defaultLocationId]);
+                    if ($defaultLocationId !== null && ! $locations->has($defaultLocationId)) {
+                        throw ValidationException::withMessages(['default_stock_location_id' => __('application.you_are_not_allowed_to_receive_stock_into_this_location_f891f063')]);
+                    }
 
                     $receivable = [];
 
@@ -1293,7 +1401,12 @@ class InventoryService
                             continue;
                         }
 
-                        $item->loadMissing('product.measurementType');
+                        $product = $item->product;
+                        if (! $product || (int) $product->company_id !== (int) $purchase->company_id) {
+                            throw ValidationException::withMessages([
+                                "lines.{$item->id}.quantity" => __('purchases.invalid_receipt_item'),
+                            ]);
+                        }
 
                         if (! $item->acceptsPurchaseQuantity($quantity)) {
                             throw ValidationException::withMessages([
@@ -1301,7 +1414,6 @@ class InventoryService
                             ]);
                         }
 
-                        $product = $item->product;
                         $batchNumber = filled($line['batch_number'] ?? null)
                             ? trim((string) $line['batch_number'])
                             : null;
@@ -1340,22 +1452,16 @@ class InventoryService
                         $expiryDate = $product->tracks_expiry ? $expiryDate : null;
 
                         $previouslyReceived = (float) $item->received_quantity;
-                        $remaining = max(0, (float) $item->ordered_quantity - $previouslyReceived);
+                        $remaining = $item->remainingQuantity();
 
-                        if ($quantity > $item->remainingQuantity()) {
+                        if ($quantity > $remaining) {
                             throw ValidationException::withMessages([
                                 "lines.{$item->id}.quantity" => __('application.receiving_quantity_cannot_exceed_remaining_quantity_19368991'),
                             ]);
                         }
 
-                        $locationId = (int) ($line['stock_location_id'] ?? $header['default_stock_location_id'] ?? InventorySettings::receivingLocation($purchase->branch_id)->id);
-                        $location = StockLocation::query()->whereKey($locationId)->lockForUpdate()->firstOrFail();
-
-                        if ((int) $location->company_id !== (int) $purchase->company_id || (int) $location->branch_id !== (int) $purchase->branch_id) {
-                            throw ValidationException::withMessages(["lines.{$item->id}.stock_location_id" => __('application.receiving_location_does_not_belong_to_this_purchase_branch_c5d40fb5')]);
-                        }
-
-                        if (! $this->canUserReceiveIntoLocation(auth()->user(), $location)) {
+                        $location = $locations->get($locationIds[$item->id]);
+                        if (! $location) {
                             throw ValidationException::withMessages(["lines.{$item->id}.stock_location_id" => __('application.you_are_not_allowed_to_receive_stock_into_this_location_f891f063')]);
                         }
 
@@ -1435,7 +1541,7 @@ class InventoryService
                     }
                     unset($line);
 
-                    $defaultLocationId = (int) ($header['default_stock_location_id'] ?? $receivable[0]['location']->id);
+                    $defaultLocationId ??= $receivable[0]['location']->id;
                     $companyId = (int) $purchase->company_id;
                     $grnNumber = $systemGeneratedGrn
                         ? $this->nextGrnNumber($companyId)
@@ -1451,16 +1557,18 @@ class InventoryService
                         'company_id' => $companyId,
                         'branch_id' => $purchase->branch_id,
                         'purchase_id' => $purchase->id,
+                        'submission_id' => $submissionId,
+                        'submission_payload_hash' => $payloadHash,
                         'grn_number' => $grnNumber,
                         'stock_location_id' => $defaultLocationId,
                         'default_stock_location_id' => $defaultLocationId,
                         'received_date' => $receivedDate,
                         'supplier_delivery_note_number' => $header['supplier_delivery_note_number'] ?? null,
                         'supplier_invoice_number' => $header['supplier_invoice_number'] ?? null,
-                        'status' => $header['status'] ?? 'posted',
+                        'status' => $receiptStatus,
                         'received_by' => $receivedBy,
-                        'posted_by' => ($header['status'] ?? 'posted') === 'posted' ? $receivedBy : null,
-                        'posted_at' => ($header['status'] ?? 'posted') === 'posted' ? now() : null,
+                        'posted_by' => $receiptStatus === 'posted' ? $receivedBy : null,
+                        'posted_at' => $receiptStatus === 'posted' ? now() : null,
                         'notes' => $notes,
                         'goods_value' => $goodsCents / 100,
                         'additional_cost_total' => $additionalCents / 100,
@@ -1526,37 +1634,15 @@ class InventoryService
                         ]);
 
                         if ($grn->status === 'posted') {
-                            StockMovement::create([
-                                'branch_id' => $purchase->branch_id,
-                                'product_id' => $item->product_id,
-                                'stock_location_id' => $location->id,
-                                'movement_type' => 'purchase_receipt',
-                                'quantity' => $stockQuantity,
-                                'quantity_in' => $stockQuantity,
-                                'quantity_out' => 0,
-                                'unit_cost' => $stockUnitCost,
-                                'unit_price' => $item->selling_price,
-                                'reference_type' => GoodsReceivingNote::class,
-                                'reference_id' => $grn->id,
-                                'notes' => __('feedback.purchase_item', ['number' => $purchase->reference_number, 'item' => $grnItem->id]),
-                                'created_by' => $receivedBy,
-                                'movement_date' => $receivedDate,
-                            ]);
-
-                            $item->increment('received_quantity', $quantity);
-                            $item->increment('base_received_quantity', $stockQuantity);
+                            $this->postPurchaseReceiptLine($purchase, $grn, $item, $grnItem, $receivedBy);
                         }
                     }
 
-                    $purchase->refresh();
-                    $fullyReceived = $purchase->items()->get()->every(fn (PurchaseItem $item) => (float) $item->received_quantity >= (float) $item->ordered_quantity);
-                    $partiallyReceived = $purchase->items()->where('received_quantity', '>', 0)->exists();
-
-                    $purchase->update([
-                        'status' => $fullyReceived ? 'received' : 'ordered',
-                        'received_by' => $partiallyReceived ? $receivedBy : $purchase->received_by,
-                        'received_at' => $partiallyReceived ? now() : $purchase->received_at,
-                    ]);
+                    if ($grn->status === 'posted') {
+                        $purchase->updateFromPostedReceipt($grn);
+                    } elseif ($purchase->status === 'draft') {
+                        $purchase->update(['status' => 'ordered']);
+                    }
 
                     return $grn->refresh();
                 }, 3);
@@ -1582,56 +1668,105 @@ class InventoryService
 
     public function postGoodsReceipt(GoodsReceivingNote $receipt, int $postedBy): GoodsReceivingNote
     {
-        return DB::transaction(function () use ($receipt, $postedBy) {
-            $receipt = GoodsReceivingNote::query()->whereKey($receipt->id)->lockForUpdate()->firstOrFail();
+        $user = auth()->user();
+        if (! $user instanceof User || (int) $user->id !== $postedBy) {
+            throw ValidationException::withMessages(['receipt' => __('purchases.receipt_access_denied')]);
+        }
+
+        return DB::transaction(function () use ($receipt, $postedBy, $user) {
+            $purchase = Purchase::query()->where('company_id', $user->company_id)
+                ->lockForUpdate()->findOrFail($receipt->purchase_id);
+            if (! $this->canUserReceivePurchase($user, $purchase)) {
+                throw ValidationException::withMessages(['receipt' => __('purchases.receipt_access_denied')]);
+            }
+
+            $receipt = $purchase->goodsReceivingNotes()->where('company_id', $purchase->company_id)
+                ->where('branch_id', $purchase->branch_id)->lockForUpdate()->findOrFail($receipt->id);
             if ($receipt->status !== 'draft') {
                 throw ValidationException::withMessages(['receipt' => __('application.only_draft_receipts_can_be_posted_7d38ff24')]);
             }
-            $purchase = Purchase::query()->whereKey($receipt->purchase_id)->lockForUpdate()->firstOrFail();
             if ($purchase->status === 'cancelled') {
                 throw ValidationException::withMessages(['receipt' => __('application.cancelled_purchases_cannot_be_received_1ae8cbcb')]);
             }
-            foreach ($receipt->items()->with('purchaseItem')->get() as $line) {
-                $item = PurchaseItem::query()->whereKey($line->purchase_item_id)->lockForUpdate()->firstOrFail();
-                if ((float) $line->received_quantity > $item->remainingQuantity()) {
+
+            $lines = $receipt->items()->where('company_id', $purchase->company_id)
+                ->where('branch_id', $purchase->branch_id)->orderBy('id')->get();
+            if ($lines->isEmpty()) {
+                throw ValidationException::withMessages(['receipt' => __('application.enter_at_least_one_quantity_to_receive_c00542ed')]);
+            }
+
+            $items = $purchase->items()->where('company_id', $purchase->company_id)
+                ->with('product')->whereKey($lines->pluck('purchase_item_id')->all())
+                ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+            $locations = $this->lockPurchaseReceivingLocations($purchase, $user, $lines->pluck('stock_location_id')->all());
+
+            foreach ($lines as $line) {
+                $item = $items->get($line->purchase_item_id);
+                if (! $item || (int) $item->product_id !== (int) $line->product_id
+                    || (int) $item->product?->company_id !== (int) $purchase->company_id) {
+                    throw ValidationException::withMessages(['receipt' => __('purchases.invalid_receipt_item')]);
+                }
+                if ($purchase->status === 'received' || (float) $line->received_quantity > $item->remainingQuantity()) {
                     throw ValidationException::withMessages(['receipt' => __('application.receipt_quantity_exceeds_the_remaining_purchase_quantity_2e2ddef7')]);
                 }
-                $location = StockLocation::query()->findOrFail($line->stock_location_id);
-                if ((int) $location->company_id !== (int) $receipt->company_id
-                    || (int) $location->branch_id !== (int) $receipt->branch_id
-                    || ! $this->canUserReceiveIntoLocation(auth()->user(), $location)) {
+                if (! $locations->has($line->stock_location_id)) {
                     throw ValidationException::withMessages(['receipt' => __('application.you_are_not_allowed_to_receive_stock_into_this_location_f891f063')]);
                 }
-                StockMovement::create([
-                    'branch_id' => $receipt->branch_id,
-                    'product_id' => $line->product_id,
-                    'stock_location_id' => $line->stock_location_id,
-                    'movement_type' => 'purchase_receipt',
-                    'quantity' => $line->stock_quantity,
-                    'quantity_in' => $line->stock_quantity,
-                    'quantity_out' => 0,
-                    'unit_cost' => $line->landed_base_unit_cost
-                        ?? round((float) $line->cost_price / max(0.0001, (float) $line->conversion_factor_snapshot), 6),
-                    'unit_price' => $item->selling_price,
-                    'reference_type' => GoodsReceivingNote::class,
-                    'reference_id' => $receipt->id,
-                    'notes' => __('feedback.purchase_item', ['number' => $purchase->reference_number, 'item' => $line->id]),
-                    'created_by' => $postedBy,
-                    'movement_date' => $receipt->received_date,
-                ]);
-                $item->increment('received_quantity', $line->received_quantity);
-                $item->increment('base_received_quantity', $line->stock_quantity);
+
+                $this->postPurchaseReceiptLine($purchase, $receipt, $item, $line, $postedBy);
             }
-            $receipt->update(['status' => 'posted', 'posted_by' => $postedBy, 'posted_at' => now()]);
-            $fullyReceived = $purchase->items()->get()->every(fn (PurchaseItem $item) => (float) $item->received_quantity >= (float) $item->ordered_quantity);
-            $purchase->update([
-                'status' => $fullyReceived ? 'received' : 'ordered',
-                'received_by' => $postedBy,
-                'received_at' => now(),
-            ]);
+
+            if (! $receipt->update(['status' => 'posted', 'posted_by' => $postedBy, 'posted_at' => now()])) {
+                throw new LogicException('Could not mark the goods receipt as posted.');
+            }
+            $purchase->updateFromPostedReceipt($receipt);
 
             return $receipt->refresh();
         }, 3);
+    }
+
+    private function lockPurchaseReceivingLocations(Purchase $purchase, User $user, array $locationIds): EloquentCollection
+    {
+        $permittedIds = $this->purchaseReceivingLocations($user, $purchase)->pluck('id')->all();
+        $targetIds = array_values(array_intersect($locationIds, $permittedIds));
+
+        return StockLocation::query()->where('company_id', $purchase->company_id)
+            ->where('branch_id', $purchase->branch_id)
+            ->where('status', 'active')->where('is_active', true)->where('can_receive_stock', true)
+            ->whereKey($targetIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+    }
+
+    private function postPurchaseReceiptLine(Purchase $purchase, GoodsReceivingNote $receipt, PurchaseItem $item, GoodsReceivingNoteItem $line, int $postedBy): void
+    {
+        $quantity = (float) $line->received_quantity;
+        $stockQuantity = (float) $line->stock_quantity;
+        if ($quantity <= 0 || $stockQuantity <= 0) {
+            throw ValidationException::withMessages(['receipt' => __('application.enter_at_least_one_quantity_to_receive_c00542ed')]);
+        }
+
+        $movement = StockMovement::create([
+            'company_id' => $purchase->company_id,
+            'branch_id' => $purchase->branch_id,
+            'product_id' => $line->product_id,
+            'stock_location_id' => $line->stock_location_id,
+            'movement_type' => 'purchase_receipt',
+            'quantity' => $stockQuantity,
+            'quantity_in' => $stockQuantity,
+            'quantity_out' => 0,
+            'unit_cost' => $line->landed_base_unit_cost
+                ?? round((float) $line->cost_price / max(0.0001, (float) $line->conversion_factor_snapshot), 6),
+            'unit_price' => $item->selling_price,
+            'reference_type' => GoodsReceivingNote::class,
+            'reference_id' => $receipt->id,
+            'notes' => __('feedback.purchase_item', ['number' => $purchase->reference_number, 'item' => $line->id]),
+            'created_by' => $postedBy,
+            'movement_date' => $receipt->received_date,
+        ]);
+
+        if (! $movement->exists || ! $item->increment('received_quantity', $quantity)
+            || ! $item->increment('base_received_quantity', $stockQuantity)) {
+            throw new LogicException('Could not post the goods receipt line.');
+        }
     }
 
     private function nextGrnNumber(int $companyId, ?int $year = null): string

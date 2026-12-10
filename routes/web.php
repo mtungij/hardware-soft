@@ -277,6 +277,7 @@ Route::middleware(['auth', 'verified'])->group(function () {
         Volt::route('/', 'customer-material-accounts.index')->name('customer-material-accounts.index');
         Volt::route('create', 'customer-material-accounts.create')->middleware('can:customer_material_accounts.create')->name('customer-material-accounts.create');
         Volt::route('reports', 'customer-material-accounts.reports')->middleware('can:customer_material_accounts.reports')->name('customer-material-accounts.reports');
+        Route::get('{customerMaterialAccount}/statement', \App\Http\Controllers\CustomerMaterialStatementController::class)->name('customer-material-accounts.statement');
         Volt::route('{customerMaterialAccount}/edit-plan', 'customer-material-accounts.edit-plan')->middleware('can:customer_material_accounts.edit')->name('customer-material-accounts.edit-plan');
         Volt::route('{customerMaterialAccount}', 'customer-material-accounts.show')->name('customer-material-accounts.show');
     });

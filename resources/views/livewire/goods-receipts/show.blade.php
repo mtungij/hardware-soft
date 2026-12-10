@@ -28,7 +28,7 @@ mount(function (GoodsReceivingNote $receipt) {
 });
 
 $postReceipt = function (InventoryService $inventory): void {
-    abort_unless(auth()->user()?->hasAnyRole(['Super Admin', __('application.admin_4e7afebc'), __('application.manager_babe3050'), __('application.store_keeper_3fe47e4a')]), 403);
+    abort_unless(auth()->user()?->hasAnyRole(['Super Admin', 'Admin', 'Manager', 'Store Keeper']), 403);
 
     try {
         $inventory->postGoodsReceipt($this->receipt, auth()->id());
@@ -51,7 +51,7 @@ $postReceipt = function (InventoryService $inventory): void {
     @endphp
 
     <x-page-header title="{{ __('application.goods_receipt_c60a3196') }}" description="{{ $receipt->grn_number }}" :breadcrumbs="['Dashboard' => route('dashboard'), 'Purchases' => route('purchases.index'), $receipt->purchase?->reference_number => route('purchases.show', $receipt->purchase), $receipt->grn_number => null]">
-        @if ($receipt->status === 'draft' && auth()->user()?->hasAnyRole(['Super Admin', 'Admin', 'Manager', 'Store Keeper']))<button type="button" wire:click="postReceipt" wire:confirm="{{ __('application.post_this_receipt_to_inventory_271c0732') }}" class="rounded-xl bg-build-orange px-4 py-2.5 text-sm font-black text-white">{{ __('application.post_inventory_32dc9acf') }}</button>@endif
+        @if ($receipt->status === 'draft' && auth()->user()?->hasAnyRole(['Super Admin', 'Admin', 'Manager', 'Store Keeper']))<button type="button" wire:click="postReceipt" wire:loading.attr="disabled" wire:target="postReceipt" wire:confirm="{{ __('application.post_this_receipt_to_inventory_271c0732') }}" class="rounded-xl bg-build-orange px-4 py-2.5 text-sm font-black text-white">{{ __('application.post_inventory_32dc9acf') }}</button>@endif
         <a href="{{ route('purchases.show', $receipt->purchase) }}" wire:navigate class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-black dark:border-slate-700">{{ __('application.back_b52b36b7') }}</a>
     </x-page-header>
 

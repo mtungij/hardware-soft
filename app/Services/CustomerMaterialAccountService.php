@@ -14,7 +14,9 @@ use App\Models\DocumentSequence;
 use App\Models\Product;
 use App\Models\StockLocation;
 use App\Models\StockMovement;
+use App\Support\BranchAccess;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -106,43 +108,83 @@ class CustomerMaterialAccountService
 
     public function recordDeposit(CustomerMaterialAccount $account, array $data, int $actorId, string $idempotencyKey): CustomerMaterialCashTransaction
     {
-        return DB::transaction(function () use ($account, $data, $actorId, $idempotencyKey): CustomerMaterialCashTransaction {
-            $existing = CustomerMaterialCashTransaction::query()->where('company_id', $account->company_id)->where('idempotency_key', $idempotencyKey)->first();
-            if ($existing) {
-                if ((int) $existing->customer_material_account_id !== (int) $account->id || $existing->transaction_type !== 'deposit') {
-                    throw ValidationException::withMessages(['idempotency_key' => __('application.this_submission_key_was_already_used_for_another_transaction_7a96783a')]);
+        $actor = BranchAccess::staff();
+        abort_unless($actor && (int) $actor->id === $actorId && $actor->can('customer_material_accounts.record_deposit')
+            && (int) $actor->company_id === (int) $account->company_id
+            && $actor->canAccessBranch((int) $account->branch_id), 403);
+
+        $amount = round((float) ($data['amount'] ?? 0), 2);
+        if (! is_finite($amount) || $amount <= 0) {
+            throw ValidationException::withMessages(['amount' => __('application.deposit_amount_must_be_greater_than_zero_b9d5d6d8')]);
+        }
+        $branchId = (int) ($data['branch_id'] ?? $account->branch_id);
+        $this->validateBranch($account, $branchId);
+
+        try {
+            return DB::transaction(function () use ($account, $data, $actorId, $idempotencyKey, $amount, $branchId): CustomerMaterialCashTransaction {
+                $account = CustomerMaterialAccount::query()->where('company_id', $account->company_id)
+                    ->where('branch_id', $branchId)->whereKey($account->id)->lockForUpdate()->firstOrFail();
+                if ($existing = $this->findDepositReplay($account, $data, $actorId, $idempotencyKey, $amount)) {
+                    return $existing;
                 }
 
-                return $existing;
-            }
+                $this->requireActive($account);
+                $method = PaymentMethodService::resolve($data['payment_method'] ?? null, $account->company_id, $branchId);
+                $reference = $this->nextNumber($account->company_id, 'customer_material_deposit', 'CMD');
+                $cash = CustomerMaterialCashTransaction::create([
+                    'company_id' => $account->company_id, 'customer_material_account_id' => $account->id,
+                    'branch_id' => $branchId, 'transaction_type' => 'deposit', 'reference_number' => $reference,
+                    'idempotency_key' => $idempotencyKey, 'amount' => $amount,
+                    'payment_method' => 'method:'.$method->id, 'payment_reference' => $data['payment_reference'] ?? null,
+                    'transacted_at' => $data['transacted_at'] ?? now(), 'notes' => $data['notes'] ?? null, 'received_by' => $actorId,
+                ]);
+                $this->statement($account, 'deposit', $reference, $amount, 0, $cash, 'Customer material deposit', $cash->notes, $cash->transacted_at, $actorId, $branchId);
+                $this->audit($account, 'deposit_recorded', $cash, null, ['amount' => $amount, 'reference' => $reference], null, $actorId);
 
-            $account = CustomerMaterialAccount::query()->whereKey($account->id)->lockForUpdate()->firstOrFail();
-            $this->requireActive($account);
-            $amount = round((float) ($data['amount'] ?? 0), 2);
-            if ($amount <= 0) {
-                throw ValidationException::withMessages(['amount' => __('application.deposit_amount_must_be_greater_than_zero_b9d5d6d8')]);
-            }
-            $branchId = (int) ($data['branch_id'] ?? $account->branch_id);
-            $this->validateBranch($account, $branchId);
-            $reference = $this->nextNumber($account->company_id, 'customer_material_deposit', 'CMD');
-            $cash = CustomerMaterialCashTransaction::create([
-                'company_id' => $account->company_id, 'customer_material_account_id' => $account->id,
-                'branch_id' => $branchId, 'transaction_type' => 'deposit', 'reference_number' => $reference,
-                'idempotency_key' => $idempotencyKey, 'amount' => $amount,
-                'payment_method' => $data['payment_method'], 'payment_reference' => $data['payment_reference'] ?? null,
-                'transacted_at' => $data['transacted_at'] ?? now(), 'notes' => $data['notes'] ?? null, 'received_by' => $actorId,
-            ]);
-            $this->statement($account, 'deposit', $reference, $amount, 0, $cash, 'Customer material deposit', $data['notes'] ?? null, $cash->transacted_at, $actorId, $branchId);
-            $this->audit($account, 'deposit_recorded', $cash, null, ['amount' => $amount, 'reference' => $reference], null, $actorId);
+                return $cash;
+            }, 3);
+        } catch (UniqueConstraintViolationException $exception) {
+            // Different accounts can race for the company-wide submission key.
+            return $this->findDepositReplay($account, $data, $actorId, $idempotencyKey, $amount) ?? throw $exception;
+        }
+    }
 
-            return $cash;
-        });
+    private function findDepositReplay(CustomerMaterialAccount $account, array $data, int $actorId, string $key, float $amount): ?CustomerMaterialCashTransaction
+    {
+        $existing = CustomerMaterialCashTransaction::withoutGlobalScopes()
+            ->where('company_id', $account->company_id)->where('idempotency_key', $key)->lockForUpdate()->first();
+        if ($existing) {
+            $method = (string) ($data['payment_method'] ?? '');
+            $sameMethod = ctype_digit($method) || str_starts_with($method, 'method:')
+                ? $existing->payment_method_id && in_array($method, [(string) $existing->payment_method_id, 'method:'.$existing->payment_method_id], true)
+                : ($method === 'cash_deposit' ? 'cash' : $method) === $existing->payment_method;
+            if ((int) $existing->customer_material_account_id !== (int) $account->id
+                || (int) $existing->branch_id !== (int) $account->branch_id
+                || (int) $existing->received_by !== $actorId || $existing->transaction_type !== 'deposit'
+                || (float) $existing->amount !== $amount || ! $sameMethod
+                || (string) $existing->payment_reference !== (string) ($data['payment_reference'] ?? '')
+                || (string) $existing->notes !== (string) ($data['notes'] ?? '')
+                || (isset($data['transacted_at']) && ! $existing->transacted_at->equalTo($data['transacted_at']))) {
+                throw ValidationException::withMessages(['idempotency_key' => __('customer_material_accounts.deposit_conflict')]);
+            }
+        }
+
+        return $existing;
     }
 
     public function refund(CustomerMaterialAccount $account, array $data, int $actorId, string $idempotencyKey): CustomerMaterialCashTransaction
     {
+        $actor = BranchAccess::staff();
+        abort_unless($actor && (int) $actor->id === $actorId && $actor->can('customer_material_accounts.refund')
+            && (int) $actor->company_id === (int) $account->company_id
+            && $actor->canAccessBranch((int) $account->branch_id), 403);
+
         return DB::transaction(function () use ($account, $data, $actorId, $idempotencyKey): CustomerMaterialCashTransaction {
-            $existing = CustomerMaterialCashTransaction::query()->where('company_id', $account->company_id)->where('idempotency_key', $idempotencyKey)->first();
+            $account = CustomerMaterialAccount::query()->where('company_id', $account->company_id)
+                ->where('branch_id', $account->branch_id)->whereKey($account->id)->lockForUpdate()->firstOrFail();
+            // A locking read sees the refund committed by the worker that held the account lock.
+            $existing = CustomerMaterialCashTransaction::query()->where('company_id', $account->company_id)
+                ->where('idempotency_key', $idempotencyKey)->lockForUpdate()->first();
             if ($existing) {
                 if ((int) $existing->customer_material_account_id !== (int) $account->id || $existing->transaction_type !== 'refund') {
                     throw ValidationException::withMessages(['idempotency_key' => __('application.this_submission_key_was_already_used_for_another_transaction_7a96783a')]);
@@ -150,13 +192,12 @@ class CustomerMaterialAccountService
 
                 return $existing;
             }
-            $account = CustomerMaterialAccount::query()->whereKey($account->id)->lockForUpdate()->firstOrFail();
             if (! in_array($account->status, ['active', 'cancelled'], true)) {
                 throw ValidationException::withMessages(['account' => __('application.refunds_are_allowed_only_on_active_or_cancelled_accounts_81cdccf5')]);
             }
             $amount = round((float) ($data['amount'] ?? 0), 2);
             $available = $this->lockedFundedBalance($account);
-            if ($amount <= 0 || $amount > $available) {
+            if (! is_finite($amount) || $amount <= 0 || $amount > $available) {
                 throw ValidationException::withMessages(['amount' => __('feedback.refund_maximum', ['amount' => number_format($available, 2)])]);
             }
             if (blank($data['reason'] ?? null)) {
@@ -164,26 +205,29 @@ class CustomerMaterialAccountService
             }
             $branchId = (int) ($data['branch_id'] ?? $account->branch_id);
             $this->validateBranch($account, $branchId);
+            $method = PaymentMethodService::resolve($data['payment_method'] ?? null, $account->company_id, $branchId);
             $reference = $this->nextNumber($account->company_id, 'customer_material_refund', 'CMR');
             $cash = CustomerMaterialCashTransaction::create([
                 'company_id' => $account->company_id, 'customer_material_account_id' => $account->id,
                 'branch_id' => $branchId, 'transaction_type' => 'refund', 'reference_number' => $reference,
                 'idempotency_key' => $idempotencyKey, 'amount' => $amount,
-                'payment_method' => $data['payment_method'], 'payment_reference' => $data['payment_reference'] ?? null,
+                'payment_method' => 'method:'.$method->id, 'payment_reference' => $data['payment_reference'] ?? null,
                 'transacted_at' => $data['transacted_at'] ?? now(), 'notes' => $data['notes'] ?? null,
                 'reason' => $data['reason'], 'received_by' => $actorId,
             ]);
-            $this->statement($account, 'deposit_refund', $reference, 0, $amount, $cash, 'Unused deposit refund', $data['reason'], $cash->transacted_at, $actorId, $branchId);
+            $this->statement($account, 'deposit_refund', $reference, 0, $amount, $cash, 'Unused deposit refund', $cash->notes ?? $cash->reason, $cash->transacted_at, $actorId, $branchId);
             $this->audit($account, 'deposit_refunded', $cash, null, ['amount' => $amount, 'reference' => $reference], $data['reason'], $actorId);
 
             return $cash;
-        });
+        }, 3);
     }
 
     public function issue(CustomerMaterialAccount $account, array $rows, int $stockLocationId, array $data, int $actorId, string $idempotencyKey): CustomerMaterialIssue
     {
         return DB::transaction(function () use ($account, $rows, $stockLocationId, $data, $actorId, $idempotencyKey): CustomerMaterialIssue {
-            $existing = CustomerMaterialIssue::query()->where('company_id', $account->company_id)->where('idempotency_key', $idempotencyKey)->first();
+            $account = CustomerMaterialAccount::query()->whereKey($account->id)->lockForUpdate()->firstOrFail();
+            $existing = CustomerMaterialIssue::query()->where('company_id', $account->company_id)
+                ->where('idempotency_key', $idempotencyKey)->lockForUpdate()->first();
             if ($existing) {
                 if ((int) $existing->customer_material_account_id !== (int) $account->id) {
                     throw ValidationException::withMessages(['idempotency_key' => __('application.this_submission_key_was_already_used_for_another_transaction_7a96783a')]);
@@ -195,7 +239,6 @@ class CustomerMaterialAccountService
                 throw ValidationException::withMessages(['lines' => __('customer_material_accounts.validation.no_material_selected')]);
             }
 
-            $account = CustomerMaterialAccount::query()->whereKey($account->id)->lockForUpdate()->firstOrFail();
             $this->requireActive($account);
             $location = StockLocation::query()->where('company_id', $account->company_id)->whereKey($stockLocationId)->lockForUpdate()->firstOrFail();
             if ((int) $location->branch_id !== (int) $account->branch_id || ! $location->isActive() || ! $location->can_issue_stock) {
@@ -203,14 +246,16 @@ class CustomerMaterialAccountService
             }
 
             $prepared = [];
+            $pendingByLine = [];
+            $pendingByProduct = [];
             $totalValue = 0.0;
             $totalCost = 0.0;
             foreach ($rows as $index => $row) {
                 $line = CustomerMaterialPlanLine::query()->where('customer_material_account_id', $account->id)->whereKey($row['plan_line_id'] ?? null)->lockForUpdate()->firstOrFail();
                 $quantity = (float) ($row['quantity'] ?? 0);
                 $issued = (float) $line->issueLines()->lockForUpdate()->sum('quantity');
-                $remaining = round((float) $line->planned_quantity - $issued, 12);
-                if ($quantity <= 0) {
+                $remaining = round((float) $line->planned_quantity - $issued - ($pendingByLine[$line->id] ?? 0), 12);
+                if (! is_finite($quantity) || $quantity <= 0) {
                     throw ValidationException::withMessages(["lines.{$index}.quantity" => __('customer_material_accounts.validation.quantity_positive')]);
                 }
                 if ($quantity > $remaining + 0.0000001) {
@@ -221,8 +266,10 @@ class CustomerMaterialAccountService
                 if (! $product->acceptsStockQuantity($baseQuantity)) {
                     throw ValidationException::withMessages(["lines.{$index}.quantity" => __('customer_material_accounts.validation.invalid_base_quantity', ['product' => $product->displayNameWithSize()])]);
                 }
-                StockMovement::query()->where('company_id', $account->company_id)->where('branch_id', $account->branch_id)->where('product_id', $product->id)->where('stock_location_id', $location->id)->lockForUpdate()->get();
-                $available = app(InventoryService::class)->getProductStock($product->id, $location->id, $account->branch_id);
+                $available = (float) StockMovement::query()->where('company_id', $account->company_id)
+                    ->where('branch_id', $account->branch_id)->where('product_id', $product->id)->where('stock_location_id', $location->id)
+                    ->selectSignedQuantity()->lockForUpdate()->first()->signed_quantity;
+                $available -= $pendingByProduct[$product->id] ?? 0;
                 if ($baseQuantity > $available + 0.0000001) {
                     throw ValidationException::withMessages(["lines.{$index}.quantity" => __('customer_material_accounts.validation.insufficient_stock', ['available' => $available, 'required' => $baseQuantity, 'unit' => $line->base_unit_code_snapshot])]);
                 }
@@ -230,6 +277,8 @@ class CustomerMaterialAccountService
                 $baseCost = app(InventoryService::class)->getAverageCost($product->id, $location->id, $account->branch_id);
                 $cost = round($baseQuantity * $baseCost, 2);
                 $prepared[] = compact('line', 'product', 'quantity', 'baseQuantity', 'value', 'baseCost', 'cost');
+                $pendingByLine[$line->id] = ($pendingByLine[$line->id] ?? 0) + $quantity;
+                $pendingByProduct[$product->id] = ($pendingByProduct[$product->id] ?? 0) + $baseQuantity;
                 $totalValue += $value;
                 $totalCost += $cost;
             }
@@ -279,7 +328,7 @@ class CustomerMaterialAccountService
             }
 
             return $issue->load('lines');
-        });
+        }, 3);
     }
 
     public function cancel(CustomerMaterialAccount $account, string $reason, int $actorId): CustomerMaterialAccount
@@ -330,9 +379,10 @@ class CustomerMaterialAccountService
 
     private function lockedFundedBalance(CustomerMaterialAccount $account): float
     {
-        $rows = CustomerMaterialTransaction::query()->where('customer_material_account_id', $account->id)->lockForUpdate()->get();
+        $balance = CustomerMaterialTransaction::query()->where('customer_material_account_id', $account->id)
+            ->selectRaw('COALESCE(SUM(credit_amount - debit_amount), 0) as balance')->lockForUpdate()->first();
 
-        return round((float) $rows->sum('credit_amount') - (float) $rows->sum('debit_amount'), 2);
+        return round((float) $balance->balance, 2);
     }
 
     private function requireActive(CustomerMaterialAccount $account): void

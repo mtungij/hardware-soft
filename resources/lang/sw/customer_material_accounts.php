@@ -1,6 +1,18 @@
 <?php
 
 return [
+    'report_cash_transactions' => 'Historia ya Amana na Marejesho',
+    'deposit_receipt_title' => 'RISITI YA AMANA YA VIFAA VYA MTEJA',
+    'refund_receipt_title' => 'MAREJESHO YA AMANA',
+    'pos_deposit' => 'Amana ya Vifaa',
+    'close_deposit' => 'Funga',
+    'search_deposit_customer' => 'Tafuta kwa jina la mteja, simu au kumbukumbu ya akaunti',
+    'select_deposit_account' => 'Chagua akaunti ya vifaa ya mteja',
+    'confirm_deposit' => 'Thibitisha amana',
+    'deposit_recorded' => 'Amana :reference imerekodiwa.',
+    'deposit_account_unavailable' => 'Chagua akaunti ya vifaa ya mteja katika tawi hili.',
+    'deposit_conflict' => 'Ombi hili tayari limerekodiwa kwa maelezo tofauti ya amana.',
+    'view_deposit_receipt' => 'Angalia risiti ya amana',
     'summary' => [
         'planned_value' => 'Thamani ya Bidhaa Zilizopangwa',
         'planned_value_help' => 'Thamani yote ya mpango wa bidhaa; si fedha zilizolipwa.',

@@ -21,6 +21,7 @@ use App\Observers\SaleWhatsAppObserver;
 use App\Support\LegacyPermissionAliases;
 use App\Support\LocalizedValidator;
 use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Database\Migrations\Migrator;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\RateLimiter;
@@ -36,6 +37,12 @@ class AppServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->app->useLangPath(resource_path('lang'));
+
+        // Defer installation and trigger DDL independently of the Dashboard read flag.
+        Migrator::withoutMigrations([
+            '2026_11_25_000003_create_stock_balance_projection',
+            '2026_11_25_000004_create_stock_projection_states',
+        ]);
     }
 
     /**

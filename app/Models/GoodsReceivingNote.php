@@ -13,6 +13,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
     'company_id',
     'branch_id',
     'purchase_id',
+    'submission_id',
+    'submission_payload_hash',
     'grn_number',
     'stock_location_id',
     'default_stock_location_id',
@@ -34,6 +36,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 class GoodsReceivingNote extends Model
 {
     use HasCompany, HasFactory;
+
+    protected $hidden = ['submission_payload_hash'];
 
     public function branch(): BelongsTo
     {

@@ -130,7 +130,8 @@ class ReportExportService
             'reports.suppliers', 'tables.suppliers' => $this->suppliers($request, $branchId, $search),
             'reports.stock-valuation', 'tables.inventory-summary' => $this->stockValuation($branchId, $request->integer('stock_location_id') ?: null, $search),
             'reports.profit-loss' => $this->profitLoss($branchId, $from, $to),
-            'reports.cashbook', 'tables.cashbook' => $this->cashbook($branchId, $from, $to),
+            'reports.cashbook' => $this->cashbook($request, $branchId, $from, $to),
+            'tables.cashbook' => $this->cashbookSessions($request, $branchId, $from, $to),
             'tables.products' => $this->products($request, $branchId, $search),
             'tables.store-stock' => $this->storeStock($request, $branchId, $search),
             'tables.categories' => $this->categories($request, $branchId, $search),
@@ -440,6 +441,7 @@ class ReportExportService
             $key === 'tables.products' => 'products.view',
             in_array($key, ['tables.store-stock', 'tables.stock-movements', 'tables.stock-transfers'], true) => 'stock.view',
             $key === 'tables.users' => 'users.view',
+            in_array($key, ['reports.cashbook', 'tables.cashbook'], true) => 'accounting.cashflow',
             str_contains($key, 'profit-loss') => 'reports.profit',
             str_contains($key, 'stock-valuation'), str_contains($key, 'inventory-summary') => 'reports.stock',
             str_contains($key, 'purchase'), str_contains($key, 'supplier') => 'reports.purchases',
@@ -865,10 +867,63 @@ class ReportExportService
         return [__('application.profit_loss_4a12196f'), [__('application.metric_b2bb7604'), __('application.amount_43dc8532')], collect($report)->map(fn ($value, $key) => [UiText::label($key), $this->formatCurrency($value)])->values()->all(), []];
     }
 
-    private function cashbook(?int $branchId, ?string $from, ?string $to): array
+    private function cashbook(Request $request, ?int $branchId, ?string $from, ?string $to): array
     {
-        $rows = CashbookSession::with('branch')->when($branchId, fn ($q) => $q->where('branch_id', $branchId))->when($from, fn ($q) => $q->whereDate('session_date', '>=', $from))->when($to, fn ($q) => $q->whereDate('session_date', '<=', $to))->latest()->get();
+        $actor = $request->user();
+        $method = $request->string('payment_method')->toString();
+        validator(['from' => $from ?: null, 'to' => $to ?: null, 'payment_method' => $method], [
+            'from' => ['nullable', 'date_format:Y-m-d'],
+            'to' => ['nullable', 'date_format:Y-m-d'],
+            'payment_method' => ['string', 'max:30'],
+        ])->validate();
+        $ledger = app(CashbookTransactions::class);
+        $entries = $ledger->query($actor, $branchId, $from, $to, $method);
+        $summary = $ledger->summary($actor, $branchId, $from, $method, $entries);
+        $excel = $request->route('format') === 'excel';
+        $formatRow = function ($entry) use ($excel): array {
+            // A note or reference beginning with a formula marker must stay text in a spreadsheet.
+            $text = fn ($value) => $excel && preg_match('/^\s*[=+@-]/u', (string) $value) ? "'".$value : $value;
 
-        return [__('application.cashbook_report_e9f0cb72'), [__('application.date_eb9a4bc1'), __('application.branch_1627510b'), __('application.opening_56e44065'), __('application.cash_in_cf5d476c'), __('application.cash_out_e6b54fb5'), __('application.expected_6ac87f34'), __('application.actual_7bb2ee60'), __('application.difference_b16f1f66')], $rows->map(fn ($s) => [$this->formatDate($s->session_date), $s->branch?->name, $this->formatCurrency($s->opening_cash), $this->formatCurrency($s->cash_in), $this->formatCurrency($s->cash_out), $this->formatCurrency($s->expected_cash), $this->formatCurrency($s->actual_cash), $this->formatCurrency($s->difference)])->all(), []];
+            return [
+                $this->formatDate($entry->transaction_date), $text($entry->reference),
+                __('cashbook.sources.'.$entry->source), $text($entry->party), $text($entry->notes),
+                $text(CashbookTransactions::paymentLabel($entry)), $text($entry->branch_name),
+                $entry->cash_in > 0 ? $this->formatCurrency($entry->cash_in) : '',
+                $entry->cash_out > 0 ? $this->formatCurrency($entry->cash_out) : '',
+            ];
+        };
+        $ordered = $ledger->ordered($entries);
+        if ($excel) {
+            $rows = $ordered->lazy(250)->map($formatRow);
+        } else {
+            $pdfRows = $ordered->limit(501)->get();
+            abort_if($pdfRows->count() > 500, 422, __('cashbook.pdf_limit'));
+            $rows = $pdfRows->map($formatRow)->all();
+        }
+        $totals = collect($summary)->mapWithKeys(fn ($amount, $metric) => [__('cashbook.'.$metric) => $this->formatCurrency($amount)])->all();
+
+        return [__('application.cashbook_report_e9f0cb72'), [
+            __('application.date_eb9a4bc1'), __('application.reference_db1c7845'), __('cashbook.source'), __('cashbook.party'),
+            __('application.notes_9c3befe7'), __('application.payment_method_f383f6a2'), __('application.branch_1627510b'),
+            __('cashbook.cash_in'), __('cashbook.cash_out'),
+        ], $rows, $totals];
+    }
+
+    private function cashbookSessions(Request $request, ?int $branchId, ?string $from, ?string $to): array
+    {
+        $query = CashbookSession::with('branch')->where('company_id', $request->user()->company_id)
+            ->when($branchId, fn ($q) => $q->where('branch_id', $branchId))
+            ->when($from, fn ($q) => $q->where('session_date', '>=', $from))
+            ->when($to, fn ($q) => $q->where('session_date', '<=', $to))->latest('session_date')->latest('id');
+        $format = fn ($s) => [$this->formatDate($s->session_date), $s->branch?->name, $this->formatCurrency($s->opening_cash), $this->formatCurrency($s->cash_in), $this->formatCurrency($s->cash_out), $this->formatCurrency($s->expected_cash), $this->formatCurrency($s->actual_cash), $this->formatCurrency($s->difference)];
+        if ($request->route('format') === 'excel') {
+            $rows = $query->lazy(250)->map($format);
+        } else {
+            $sessions = $query->limit(501)->get();
+            abort_if($sessions->count() > 500, 422, __('cashbook.pdf_limit'));
+            $rows = $sessions->map($format)->all();
+        }
+
+        return [__('cashbook.drawer_sessions'), [__('application.date_eb9a4bc1'), __('application.branch_1627510b'), __('application.opening_56e44065'), __('cashbook.cash_in'), __('cashbook.cash_out'), __('application.expected_6ac87f34'), __('application.actual_7bb2ee60'), __('application.difference_b16f1f66')], $rows, []];
     }
 }

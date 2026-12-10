@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\GoodsReceivingNote;
 use App\Models\Product;
 use App\Models\ProductLocationSetting;
 use App\Models\Purchase;
@@ -10,15 +11,18 @@ use App\Services\InventoryService;
 use App\Services\PurchaseCostBreakdownService;
 use App\Support\InventorySettings;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 
 use function Livewire\Volt\layout;
 use function Livewire\Volt\mount;
+use function Livewire\Volt\protect;
 use function Livewire\Volt\state;
 
 layout('layouts.app');
 
 state(['purchase' => null, 'purchase_id' => null])->locked();
+state(['submissionId' => ''])->locked()->url(as: 'submission', keep: true);
 
 state([
     'grn_number' => '',
@@ -33,6 +37,19 @@ state([
 ]);
 
 mount(function (Purchase $purchase, InventoryService $inventory) {
+    abort_unless($inventory->canUserReceivePurchase(auth()->user(), $purchase), 403);
+    $requestedSubmission = request()->query('submission');
+    if ($requestedSubmission !== null) {
+        abort_unless(is_string($requestedSubmission) && Str::isUuid($requestedSubmission), 404);
+        $this->submissionId = $requestedSubmission;
+        if ($receipt = $inventory->findPurchaseReceiptSubmission($purchase, $this->submissionId, auth()->user())) {
+            $this->showRecordedReceipt($receipt, $purchase);
+
+            return;
+        }
+    } else {
+        $this->submissionId = (string) Str::uuid();
+    }
     abort_if($purchase->status === 'cancelled' || $purchase->status === 'received', 403);
 
     app(PurchaseCostBreakdownService::class)->ensureDefaultTypes((int) $purchase->company_id);
@@ -49,19 +66,16 @@ mount(function (Purchase $purchase, InventoryService $inventory) {
         ?: InventorySettings::receivingLocation((int) $purchase->branch_id);
     $this->default_stock_location_id = (string) $defaultLocation->id;
 
+    $preferredLocations = ProductLocationSetting::query()
+        ->where('company_id', $purchase->company_id)
+        ->whereIn('product_id', $this->purchase->items->pluck('product_id'))
+        ->where(fn ($query) => $query->where('branch_id', $purchase->branch_id)->orWhereNull('branch_id'))
+        ->whereNotNull('preferred_receiving_location_id')
+        ->orderByDesc('branch_id')->get()->unique('product_id')->keyBy('product_id');
+    $eligibleIds = $locations->keyBy('id');
     foreach ($this->purchase->items as $item) {
-        $preferred = ProductLocationSetting::query()
-            ->where('product_id', $item->product_id)
-            ->where(fn ($query) => $query->where('branch_id', $this->purchase->branch_id)->orWhereNull('branch_id'))
-            ->whereNotNull('preferred_receiving_location_id')
-            ->orderByDesc('branch_id')
-            ->value('preferred_receiving_location_id');
-
-        $locationId = $preferred ?: $this->default_stock_location_id;
-
-        if (! $this->availableReceivingLocations()->contains('id', (int) $locationId)) {
-            $locationId = $this->default_stock_location_id;
-        }
+        $preferredId = $preferredLocations->get($item->product_id)?->preferred_receiving_location_id;
+        $locationId = $eligibleIds->has($preferredId) ? $preferredId : $this->default_stock_location_id;
 
         $this->lines[$item->id] = [
             'quantity' => '0',
@@ -76,32 +90,7 @@ mount(function (Purchase $purchase, InventoryService $inventory) {
 });
 
 $availableReceivingLocations = function () {
-    $user = auth()->user();
-    $branchId = (int) ($this->purchase?->branch_id ?: Purchase::find($this->purchase_id)?->branch_id);
-    $locations = $user?->permittedStockLocations('can_receive', $branchId)
-        ->filter(fn (StockLocation $location) => app(InventoryService::class)->canUserReceiveIntoLocation($user, $location))
-        ->values() ?? collect();
-
-    if ($locations->isNotEmpty()) {
-        return $locations;
-    }
-
-    if ($user?->stockLocations()->exists()) {
-        return collect();
-    }
-
-    if ($user?->hasAnyRole(['Super Admin', 'Admin', 'Manager', 'Store Keeper'])) {
-        return StockLocation::query()
-            ->where('branch_id', $branchId)
-            ->where('status', 'active')
-            ->where('is_active', true)
-            ->where('can_receive_stock', true)
-            ->orderByDesc('is_default')
-            ->orderBy('name')
-            ->get()->filter(fn (StockLocation $location) => app(InventoryService::class)->canUserReceiveIntoLocation($user, $location))->values();
-    }
-
-    return collect();
+    return app(InventoryService::class)->purchaseReceivingLocations(auth()->user(), $this->purchase);
 };
 
 $updatedDefaultStockLocationId = function ($value) {
@@ -215,11 +204,11 @@ $locationBreakdown = function () {
 };
 
 $openConfirmation = function () {
-    $this->validateReceiving();
+    $this->validateReceiving(checkRemaining: true);
     $this->dispatch('open-modal', 'confirm-receiving');
 };
 
-$validateReceiving = function () {
+$validateReceiving = protect(function (bool $checkRemaining = false) {
     $locationIds = $this->availableReceivingLocations()->pluck('id')->map(fn ($id) => (string) $id)->all();
 
     $rules = [
@@ -277,8 +266,8 @@ $validateReceiving = function () {
 
         $hasQuantity = true;
 
-        if ($quantity > $item->remainingQuantity()) {
-            $this->addError("lines.{$item->id}.quantity", 'Quantity cannot exceed remaining quantity.');
+        if ($checkRemaining && $quantity > $item->remainingQuantity()) {
+            $this->addError("lines.{$item->id}.quantity", __('application.receiving_quantity_cannot_exceed_remaining_quantity_19368991'));
         }
     }
 
@@ -289,43 +278,40 @@ $validateReceiving = function () {
     if ($this->getErrorBag()->any()) {
         throw \Illuminate\Validation\ValidationException::withMessages($this->getErrorBag()->toArray());
     }
-};
+});
 
-$saveDraft = function (InventoryService $inventory) {
-    $this->validateReceiving();
+$showRecordedReceipt = protect(function (GoodsReceivingNote $receipt, Purchase $purchase) {
+    $this->resetErrorBag();
+    session()->flash('success', __('purchases.receipt_already_recorded', ['number' => $receipt->grn_number]));
+    $this->redirectRoute('purchases.show', ['purchase' => $purchase->id], navigate: true);
+});
 
+$submitReceipt = protect(function (InventoryService $inventory, string $status) {
     $purchase = Purchase::query()->findOrFail($this->purchase_id);
-    $inventory->receivePurchase($purchase, $this->lines, $this->received_date, auth()->id(), $this->notes, [
+    $receipt = $inventory->receivePurchase($purchase, $this->lines, $this->received_date, auth()->id(), $this->notes, [
         'grn_number' => $this->grn_number,
         'grn_is_system_generated' => true,
         'default_stock_location_id' => (int) $this->default_stock_location_id,
         'supplier_delivery_note_number' => $this->supplier_delivery_note_number ?: null,
         'supplier_invoice_number' => $this->supplier_invoice_number ?: null,
-        'status' => 'draft',
+        'status' => $status,
         'additional_costs' => $this->additional_costs,
-    ]);
+    ], submissionId: $this->submissionId, validateNewReceipt: fn () => $this->validateReceiving());
 
-    session()->flash('success', __('application.goods_receipt_draft_saved_882ef2a5'));
+    if (! $receipt->wasRecentlyCreated) {
+        $this->showRecordedReceipt($receipt, $purchase);
+
+        return;
+    }
+
+    session()->flash('success', $receipt->status === 'posted'
+        ? __('purchases.receipt_posted', ['number' => $receipt->grn_number])
+        : __('application.goods_receipt_draft_saved_882ef2a5'));
     $this->redirectRoute('purchases.show', ['purchase' => $purchase->id], navigate: true);
-};
+});
 
-$postReceipt = function (InventoryService $inventory) {
-    $this->validateReceiving();
-
-    $purchase = Purchase::query()->findOrFail($this->purchase_id);
-    $inventory->receivePurchase($purchase, $this->lines, $this->received_date, auth()->id(), $this->notes, [
-        'grn_number' => $this->grn_number,
-        'grn_is_system_generated' => true,
-        'default_stock_location_id' => (int) $this->default_stock_location_id,
-        'supplier_delivery_note_number' => $this->supplier_delivery_note_number ?: null,
-        'supplier_invoice_number' => $this->supplier_invoice_number ?: null,
-        'status' => 'posted',
-        'additional_costs' => $this->additional_costs,
-    ]);
-
-    session()->flash('success', __('application.purchase_received_successfully_206f7979'));
-    $this->redirectRoute('purchases.show', ['purchase' => $purchase->id], navigate: true);
-};
+$saveDraft = fn (InventoryService $inventory) => $this->submitReceipt($inventory, 'draft');
+$postReceipt = fn (InventoryService $inventory) => $this->submitReceipt($inventory, 'posted');
 
 ?>
 
@@ -582,9 +568,12 @@ $postReceipt = function (InventoryService $inventory) {
             </div>
 
             <div class="flex flex-wrap gap-2">
-                <button type="button" wire:click="openConfirmation" class="rounded-xl bg-build-orange px-4 py-2.5 text-sm font-black text-white">{{ __('application.review_receipt_88081878') }}</button>
+                <button type="button" wire:click="openConfirmation" wire:loading.attr="disabled" wire:target="openConfirmation,saveDraft,postReceipt" class="rounded-xl bg-build-orange px-4 py-2.5 text-sm font-black text-white">{{ __('application.review_receipt_88081878') }}</button>
                 <a href="{{ route('purchases.show', $purchase->id) }}" wire:navigate class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-black dark:border-slate-700">{{ __('application.cancel_77dfd213') }}</a>
             </div>
+            @error('receipt')
+                <p class="text-sm text-red-700 dark:text-red-300" role="alert">{{ $message }}</p>
+            @enderror
         </form>
     </x-card>
 
@@ -608,10 +597,13 @@ $postReceipt = function (InventoryService $inventory) {
                     </div>
                 @endforeach
             </div>
+            @if ($errors->any())
+                <p class="mt-4 text-sm text-red-700 dark:text-red-300" role="alert">{{ $errors->first() }}</p>
+            @endif
             <div class="mt-5 flex flex-wrap justify-end gap-2">
                 <button type="button" x-on:click="$dispatch('close-modal', 'confirm-receiving')" class="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-black dark:border-slate-700">{{ __('application.cancel_77dfd213') }}</button>
-                <button type="button" wire:click="saveDraft" class="rounded-xl border border-cyan-200 px-4 py-2.5 text-sm font-black text-cyan-700 dark:border-cyan-500/30 dark:text-cyan-200">{{ __('application.save_as_draft_c031325d') }}</button>
-                <button type="button" wire:click="postReceipt" class="rounded-xl bg-build-orange px-4 py-2.5 text-sm font-black text-white">{{ __('application.confirm_and_post_receipt_160867be') }}</button>
+                <button type="button" wire:click="saveDraft" wire:loading.attr="disabled" wire:target="saveDraft,postReceipt" class="rounded-xl border border-cyan-200 px-4 py-2.5 text-sm font-black text-cyan-700 dark:border-cyan-500/30 dark:text-cyan-200">{{ __('application.save_as_draft_c031325d') }}</button>
+                <button type="button" wire:click="postReceipt" wire:loading.attr="disabled" wire:target="saveDraft,postReceipt" class="rounded-xl bg-build-orange px-4 py-2.5 text-sm font-black text-white">{{ __('application.confirm_and_post_receipt_160867be') }}</button>
             </div>
         </div>
     </x-modal>

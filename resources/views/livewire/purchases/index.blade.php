@@ -3,6 +3,7 @@
 use App\Models\Purchase;
 use App\Models\Supplier;
 use App\Services\PurchaseOrderEmailService;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Livewire\WithPagination;
 
@@ -32,29 +33,33 @@ $canResendEmail = fn () => auth()->user()->can('resend purchase emails') || auth
 $cancelPurchase = function (int $purchaseId) {
     abort_unless($this->canManage(), 403);
 
-    $purchase = Purchase::with('items')->findOrFail($purchaseId);
+    $changed = DB::transaction(function () use ($purchaseId) {
+        $purchase = Purchase::query()->lockForUpdate()->findOrFail($purchaseId);
 
-    if (! $purchase->canBeModified()) {
+        return $purchase->canBeModified() && $purchase->update(['status' => 'cancelled']);
+    }, 3);
+
+    if ($changed) {
+        session()->flash('success', __('application.purchase_cancelled_1eb379e3'));
+    } else {
         session()->flash('error', __('application.received_purchases_cannot_be_cancelled_7a89f334'));
-        return;
     }
-
-    $purchase->update(['status' => 'cancelled']);
-    session()->flash('success', __('application.purchase_cancelled_1eb379e3'));
 };
 
 $deletePurchase = function (int $purchaseId) {
     abort_unless($this->canManage(), 403);
 
-    $purchase = Purchase::with('items')->findOrFail($purchaseId);
+    $changed = DB::transaction(function () use ($purchaseId) {
+        $purchase = Purchase::query()->lockForUpdate()->findOrFail($purchaseId);
 
-    if (! $purchase->canBeModified()) {
+        return $purchase->canBeModified() && $purchase->delete();
+    }, 3);
+
+    if ($changed) {
+        session()->flash('success', __('application.purchase_deleted_9ab56f12'));
+    } else {
         session()->flash('error', __('application.received_purchases_cannot_be_deleted_0f072fe3'));
-        return;
     }
-
-    $purchase->delete();
-    session()->flash('success', __('application.purchase_deleted_9ab56f12'));
 };
 
 $sendPurchaseOrder = function (int $purchaseId, PurchaseOrderEmailService $service) {
@@ -117,6 +122,8 @@ $sendPurchaseOrder = function (int $purchaseId, PurchaseOrderEmailService $servi
         @php
             $purchases = Purchase::query()
                 ->with(['supplier', 'branch'])
+                ->withExists(['items as has_received_items' => fn ($query) => $query->where('received_quantity', '>', 0),
+                    'goodsReceivingNotes as has_posted_receipts' => fn ($query) => $query->where('status', 'posted')])
                 ->when($search, fn ($query) => $query->where(fn ($q) => $q->where('reference_number', 'like', "%{$search}%")->orWhere('invoice_number', 'like', "%{$search}%")))
                 ->when($supplierFilter, fn ($query) => $query->where('supplier_id', $supplierFilter))
                 ->when($statusFilter, fn ($query) => $query->where('status', $statusFilter))

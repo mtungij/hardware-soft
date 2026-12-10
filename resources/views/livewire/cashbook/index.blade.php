@@ -38,7 +38,11 @@ $openSession = function (CashbookService $cashbook) {
 ?>
 
 <div>
-    <x-page-header title="{{ __('application.cashbook_cf8b3a51') }}" description="{{ __('application.open_reconcile_and_close_daily_branch_cash_sessions_0bafea87') }}" :breadcrumbs="['Dashboard' => route('dashboard'), 'Cashbook' => null]" />
+    <x-page-header title="{{ __('application.cashbook_cf8b3a51') }}" description="{{ __('application.open_reconcile_and_close_daily_branch_cash_sessions_0bafea87') }}" :breadcrumbs="['Dashboard' => route('dashboard'), 'Cashbook' => null]">
+        @can('accounting.cashflow')
+            <a href="{{ route('reports.cashbook') }}" wire:navigate class="rounded-lg border px-4 py-2 text-sm font-bold dark:border-slate-700">{{ __('cashbook.transactions') }}</a>
+        @endcan
+    </x-page-header>
 
     @php
         $sessions = CashbookSession::with(['branch', 'openedBy', 'closedBy'])->latest('session_date')->paginate(12);

@@ -52,8 +52,10 @@ $closeSession = function (CashbookService $cashbook) {
             <x-table :headers="[__('application.metric_b2bb7604'), __('application.amount_43dc8532')]">
                 <tr><td class="px-4 py-3">{{ __('application.cash_sales_2d1ab6e2') }}</td><td class="px-4 py-3 text-right">TZS {{ \App\Support\NumberFormatter::money($cashbookSession->cash_sales) }}</td></tr>
                 <tr><td class="px-4 py-3">{{ __('application.customer_payments_62a7db50') }}</td><td class="px-4 py-3 text-right">TZS {{ \App\Support\NumberFormatter::money($cashbookSession->customer_payments) }}</td></tr>
+                <tr><td class="px-4 py-3">{{ __('cashbook.sources.material_deposit') }}</td><td class="px-4 py-3 text-right">TZS {{ \App\Support\NumberFormatter::money(round((float) $cashbookSession->cash_in - (float) $cashbookSession->cash_sales - (float) $cashbookSession->customer_payments, 2)) }}</td></tr>
                 <tr><td class="px-4 py-3">{{ __('application.supplier_payments_81f23e8c') }}</td><td class="px-4 py-3 text-right">TZS {{ \App\Support\NumberFormatter::money($cashbookSession->supplier_payments) }}</td></tr>
                 <tr><td class="px-4 py-3">{{ __('application.expenses_8d437dbf') }}</td><td class="px-4 py-3 text-right">TZS {{ \App\Support\NumberFormatter::money($cashbookSession->expenses) }}</td></tr>
+                <tr><td class="px-4 py-3">{{ __('cashbook.sources.material_refund') }}</td><td class="px-4 py-3 text-right">TZS {{ \App\Support\NumberFormatter::money(round((float) $cashbookSession->cash_out - (float) $cashbookSession->supplier_payments - (float) $cashbookSession->expenses, 2)) }}</td></tr>
                 <tr><td class="px-4 py-3 font-bold">{{ __('application.difference_b16f1f66') }}</td><td class="px-4 py-3 text-right font-bold">TZS {{ \App\Support\NumberFormatter::money($cashbookSession->difference) }}</td></tr>
             </x-table>
         </x-card>

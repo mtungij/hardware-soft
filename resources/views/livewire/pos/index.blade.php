@@ -1,11 +1,14 @@
 <?php
 
 use App\Models\Customer;
+use App\Models\CustomerMaterialAccount;
 use App\Models\Product;
 use App\Models\SalesOrder;
 use App\Models\StockLocation;
+use App\Services\CustomerMaterialAccountService;
 use App\Services\InventoryService;
 use App\Services\LocationPriceService;
+use App\Services\PaymentMethodService;
 use App\Services\ProductUnitConversionService;
 use App\Services\PosQuotationService;
 use App\Services\PosQuotationDelivery;
@@ -20,6 +23,7 @@ use App\Support\PosCatalog;
 use App\Support\UiText;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Arr;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
@@ -71,6 +75,12 @@ state([
 ]);
 
 state(['company_id' => null, 'draft_warning' => ''])->locked();
+state([
+    'material_deposit_search' => '', 'material_deposit_account_id' => '',
+    'material_deposit_amount' => '', 'material_deposit_method' => '',
+    'material_deposit_reference' => '', 'material_deposit_notes' => '',
+]);
+state(['material_deposit_key' => '', 'material_deposit_receipt' => null])->locked();
 
 state(['quote_name' => '', 'quote_phone' => '', 'quote_date' => '', 'quote_until' => '', 'quote_notes' => '', 'quote_format' => 'text']);
 state([
@@ -114,7 +124,75 @@ $updatedBranchId = function () {
     $this->stock_location_id = $locations->count() === 1 ? (string) $locations->first()->id : '';
     $this->customer_id = '';
     $this->quick_customer_branch_id = $this->branch_id;
+    $this->reset('material_deposit_key', 'material_deposit_receipt');
     $this->payments = [['payment_method' => \App\Services\PaymentMethodService::defaultValue($this->company_id, (int) $this->branch_id), 'amount' => '0', 'reference_number' => '']];
+};
+
+$materialDepositAccounts = protect(function () {
+    $actor = auth()->user();
+    abort_unless($actor->can('customer_material_accounts.record_deposit')
+        && $this->company_id && $actor->canAccessBranch((int) $this->branch_id), 403);
+
+    return CustomerMaterialAccount::query()->where('company_id', $this->company_id)
+        ->where('branch_id', $this->branch_id)
+        ->whereHas('customer', fn ($customer) => $customer
+            ->where('company_id', $this->company_id)
+            ->where('branch_id', $this->branch_id)
+            ->where('status', 'active')
+            ->where(fn ($query) => $query->whereNull('is_system_customer')->orWhere('is_system_customer', false)));
+});
+
+$materialDepositMatches = computed(function () {
+    $search = is_string($this->material_deposit_search) ? mb_substr(trim($this->material_deposit_search), 0, 100) : '';
+
+    return $this->materialDepositAccounts()->where('status', 'active')
+        ->when($search !== '', fn ($query) => $query->where(fn ($matches) => $matches
+            ->where('reference_number', 'like', "%{$search}%")
+            ->orWhereHas('customer', fn ($customer) => $customer->where('name', 'like', "%{$search}%")->orWhere('phone', 'like', "%{$search}%"))))
+        ->with('customer:id,name')->orderBy('id')->limit(20)->get();
+});
+
+$openMaterialDeposit = function () {
+    $this->materialDepositAccounts();
+    $this->reset('material_deposit_search', 'material_deposit_account_id', 'material_deposit_amount', 'material_deposit_reference', 'material_deposit_notes', 'material_deposit_receipt');
+    $this->resetValidation();
+    $this->material_deposit_method = PaymentMethodService::defaultValue($this->company_id, (int) $this->branch_id);
+    $this->material_deposit_key = (string) Str::uuid();
+    $this->dispatch('open-modal', 'pos-material-deposit');
+};
+
+$recordMaterialDeposit = function (CustomerMaterialAccountService $service) {
+    $accounts = $this->materialDepositAccounts();
+    abort_unless(Str::isUuid($this->material_deposit_key), 403);
+    $data = $this->validate([
+        'material_deposit_account_id' => ['required', 'integer'],
+        'material_deposit_amount' => ['required', 'numeric', 'gt:0', 'decimal:0,2', 'max:999999999999.99'],
+        'material_deposit_method' => ['required', 'string'],
+        'material_deposit_reference' => ['nullable', 'string', 'max:255'],
+        'material_deposit_notes' => ['nullable', 'string', 'max:1000'],
+    ]);
+    $account = $accounts->find($data['material_deposit_account_id']);
+    if (! $account) {
+        throw ValidationException::withMessages(['material_deposit_account_id' => __('customer_material_accounts.deposit_account_unavailable')]);
+    }
+    try {
+        $deposit = $service->recordDeposit($account, [
+            'amount' => $data['material_deposit_amount'],
+            'payment_method' => $data['material_deposit_method'],
+            'payment_reference' => $data['material_deposit_reference'] === '' ? null : $data['material_deposit_reference'],
+            'notes' => $data['material_deposit_notes'] === '' ? null : $data['material_deposit_notes'],
+            'branch_id' => (int) $this->branch_id,
+        ], auth()->id(), $this->material_deposit_key);
+    } catch (ValidationException $exception) {
+        $fields = ['amount' => 'material_deposit_amount', 'payment_method' => 'material_deposit_method', 'account' => 'material_deposit_account_id'];
+
+        throw ValidationException::withMessages(collect($exception->errors())
+            ->mapWithKeys(fn ($messages, $key) => [($fields[$key] ?? 'material_deposit') => $messages])->all());
+    }
+    $this->material_deposit_receipt = [
+        'id' => $deposit->id, 'reference' => $deposit->reference_number,
+        'balance' => $account->availableFundedBalance(),
+    ];
 };
 
 $products = protect(fn () => PosCatalog::products(auth()->user())->where('status', 'active'));
@@ -1507,7 +1585,11 @@ $completeSale = function (InventoryService $inventory) {
             : null;
     @endphp
 
-    <x-page-header title="{{ __('application.pos_sales_450223da') }}" description="{{ __('application.build_one_sale_from_any_authorised_selling_location_7444c542') }}" :breadcrumbs="['Dashboard' => route('dashboard'), 'POS Sales' => null]" />
+    <x-page-header title="{{ __('application.pos_sales_450223da') }}" description="{{ __('application.build_one_sale_from_any_authorised_selling_location_7444c542') }}" :breadcrumbs="['Dashboard' => route('dashboard'), 'POS Sales' => null]">
+        @can('customer_material_accounts.record_deposit')
+            <button type="button" wire:click="openMaterialDeposit" wire:loading.attr="disabled" wire:target="openMaterialDeposit,recordMaterialDeposit" class="rounded-lg border border-build-orange px-4 py-2 text-sm font-bold text-build-orange">{{ __('customer_material_accounts.pos_deposit') }}</button>
+        @endcan
+    </x-page-header>
 
     @if ($draft_warning)
         <p role="status" class="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100">{{ $draft_warning }}</p>
@@ -2045,6 +2127,9 @@ $completeSale = function (InventoryService $inventory) {
     @endif
     @include('livewire.pos.quotation-modals')
     @include('livewire.pos.sales-order-modals')
+    @can('customer_material_accounts.record_deposit')
+        @include('livewire.pos.material-deposit')
+    @endcan
 
     <x-modal name="quick-customer" maxWidth="3xl">
         <div class="flex items-start justify-between gap-4 border-b border-slate-200 px-5 py-4 dark:border-slate-800">

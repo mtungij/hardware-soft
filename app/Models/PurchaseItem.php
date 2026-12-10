@@ -108,7 +108,7 @@ class PurchaseItem extends Model
 
     public function remainingQuantity(): float
     {
-        return max(0, (float) $this->ordered_quantity - (float) $this->received_quantity);
+        return max(0, round((float) $this->ordered_quantity - (float) $this->received_quantity, 4));
     }
 
     protected function casts(): array

@@ -1,6 +1,18 @@
 <?php
 
 return [
+    'report_cash_transactions' => 'Deposit and Refund History',
+    'deposit_receipt_title' => 'CUSTOMER MATERIAL DEPOSIT RECEIPT',
+    'refund_receipt_title' => 'DEPOSIT REFUND',
+    'pos_deposit' => 'Material Deposit',
+    'close_deposit' => 'Close',
+    'search_deposit_customer' => 'Search by customer name, phone or account reference',
+    'select_deposit_account' => 'Select a customer material account',
+    'confirm_deposit' => 'Confirm deposit',
+    'deposit_recorded' => 'Deposit :reference recorded.',
+    'deposit_account_unavailable' => 'Select a customer material account in this branch.',
+    'deposit_conflict' => 'This submission was already recorded with different deposit details.',
+    'view_deposit_receipt' => 'View deposit receipt',
     'summary' => [
         'planned_value' => 'Planned Material Value',
         'planned_value_help' => 'Full value of the material plan; this is not money paid.',

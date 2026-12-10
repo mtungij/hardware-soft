@@ -114,7 +114,8 @@ $totalAmount = function () {
     return collect($this->items)->sum(fn ($item) => (float) ($item['ordered_quantity'] ?? 0) * (float) ($item['cost_price'] ?? 0));
 };
 
-$savePurchase = function (string $status) {
+$savePurchase = function (mixed $status) {
+    Purchase::validateEditableStatus($status);
     abort_unless($this->purchase->canBeModified(), 403);
 
     $historicalProductIds = $this->purchase->items()->pluck('product_id')->map(fn ($id) => (int) $id)->all();
@@ -171,8 +172,11 @@ $savePurchase = function (string $status) {
 
 
     DB::transaction(function () use ($validated, $status, $total) {
+        $purchase = Purchase::query()->lockForUpdate()->findOrFail($this->purchase->id);
+        abort_unless($purchase->canBeModified(), 403);
+
         $paid = (float) $validated['paid_amount'];
-        $this->purchase->update([
+        $purchase->update([
             'branch_id' => $validated['branch_id'],
             'supplier_id' => $validated['supplier_id'],
             'purchase_date' => $validated['purchase_date'],
@@ -186,8 +190,8 @@ $savePurchase = function (string $status) {
             'notes' => $validated['notes'],
         ]);
 
-        $originalItems = $this->purchase->items->keyBy('id');
-        $this->purchase->items()->delete();
+        $originalItems = $purchase->items()->with(['purchaseUnit', 'stockUnit'])->get()->keyBy('id');
+        $purchase->items()->delete();
 
         foreach ($validated['items'] as $index => $item) {
             $product = Product::query()->with(['unit', 'purchaseUnit'])->findOrFail($item['product_id']);
@@ -229,7 +233,7 @@ $savePurchase = function (string $status) {
                 ]);
             }
 
-            $purchaseItem = $this->purchase->items()->create([
+            $purchaseItem = $purchase->items()->create([
                 'product_id' => $product->id,
                 'product_unit_conversion_id' => $selectedConversionId,
                 'purchase_unit_id' => $purchaseUnitId,
@@ -249,7 +253,7 @@ $savePurchase = function (string $status) {
                 'line_total' => $quantity * $cost,
             ]);
         }
-    });
+    }, 3);
 
     session()->flash('success', __('application.purchase_updated_successfully_46d4435c'));
     $this->redirectRoute('purchases.index', navigate: true);
@@ -262,5 +266,6 @@ $savePurchase = function (string $status) {
 
 
 
+    @error('status') <p class="text-sm text-red-700 dark:text-red-300" role="alert">{{ $message }}</p> @enderror
     @include('livewire.purchases.partials.form-fields')
 </div>
